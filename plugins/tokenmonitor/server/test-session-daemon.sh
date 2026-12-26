@@ -76,9 +76,11 @@ while [ "$i" -lt 100 ] && [ ! -s "$work/out2" ]; do sleep 0.1; i=$((i + 1)); don
     printf 'FAIL - expected two live session leases\n'; exit 1; }
 
 # A session supervisor must restore the invariant after a daemon crash without
-# waiting for a third client to open.
+# waiting for a third client to open. SIGKILL leaves the lock behind, so it also
+# proves the parent session reaps the daemon: a zombie would still look alive.
+for sig in TERM KILL; do
 old_daemon_pid="$daemon_pid"
-kill "$old_daemon_pid"
+kill -"$sig" "$old_daemon_pid"
 i=0
 while [ "$i" -lt 120 ]; do
     daemon_pid=$(cat "$runtime/broker.lock/pid" 2>/dev/null || true)
@@ -90,9 +92,10 @@ while [ "$i" -lt 120 ]; do
 done
 if [ -z "$daemon_pid" ] || [ "$daemon_pid" = "$old_daemon_pid" ] \
    || ! kill -0 "$daemon_pid" 2>/dev/null; then
-    printf 'FAIL - live sessions did not restart a stopped daemon\n'
+    printf 'FAIL - live sessions did not restart a daemon stopped by SIG%s\n' "$sig"
     exit 1
 fi
+done
 
 # Closing one stdio peer removes exactly its lease but keeps the shared daemon.
 kill "$f1"

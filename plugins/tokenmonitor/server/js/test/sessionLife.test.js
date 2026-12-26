@@ -5,7 +5,7 @@ import path from "node:path";
 import test from "node:test";
 
 import {
-  acquireDaemonLock, createLease, daemonLogTail, liveSessionCount, runtimeDir, waitForNoSessions,
+  RespawnBackoff, acquireDaemonLock, createLease, daemonLogTail, liveSessionCount, runtimeDir, waitForNoSessions,
 } from "../src/sessionLife.js";
 import { loadSharedSnapshot, Role, State } from "../src/state.js";
 
@@ -63,6 +63,15 @@ test("stale leases are reaped and idle monitor resolves", async () => {
     if (old == null) delete process.env.TMON_RUNTIME_DIR;
     else process.env.TMON_RUNTIME_DIR = old;
   }
+});
+
+test("respawn backoff spaces failed starts and resets on a live daemon", () => {
+  const b = new RespawnBackoff();
+  const got = [];
+  for (let t = 0; t < 40; t++) if (b.due(false)) got.push(t);
+  assert.deepEqual(got, [0, 1, 3, 7, 15, 27, 39]);
+  assert.equal(b.due(true), false);
+  assert.equal(b.due(false), true);
 });
 
 test("daemon log tail is shared with MCP adapters", () => {

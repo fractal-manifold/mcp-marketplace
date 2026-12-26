@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 )
@@ -88,5 +89,24 @@ func TestMonitorCancelsAfterGrace(t *testing.T) {
 	case <-done:
 	case <-time.After(time.Second):
 		t.Fatal("monitor did not stop with its context")
+	}
+}
+
+func TestRespawnBackoff(t *testing.T) {
+	var b respawnBackoff
+	var got []int
+	for tick := 0; tick < 40; tick++ {
+		if b.due(false) {
+			got = append(got, tick)
+		}
+	}
+	if want := []int{0, 1, 3, 7, 15, 27, 39}; !slices.Equal(got, want) {
+		t.Fatalf("attempts at ticks %v, want %v", got, want)
+	}
+	if b.due(true) {
+		t.Fatal("must not start a daemon while one is running")
+	}
+	if !b.due(false) {
+		t.Fatal("a live daemon must reset the backoff")
 	}
 }

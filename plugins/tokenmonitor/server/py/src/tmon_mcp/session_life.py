@@ -17,6 +17,8 @@ HEARTBEAT_SECONDS = 5.0
 STALE_AFTER_SECONDS = 30.0
 IDLE_GRACE_SECONDS = 10.0
 MAX_DAEMON_LOG_BYTES = 2 * 1024 * 1024
+# Longest gap between daemon start attempts, in heartbeats (60 s).
+MAX_RESPAWN_TICKS = 12
 
 
 def runtime_dir() -> Path:
@@ -163,9 +165,12 @@ def start_daemon(config_path: str = "") -> None:
     else:
         kwargs["start_new_session"] = True
     try:
-        subprocess.Popen(argv, **kwargs)
+        proc = subprocess.Popen(argv, **kwargs)
     finally:
         log.close()
+    # Reap the daemon when it exits: a killed daemon left as a zombie would
+    # still look alive to _process_alive and never be restarted.
+    threading.Thread(target=proc.wait, name="tmon-daemon-reaper", daemon=True).start()
 
 
 def daemon_log_tail(limit: int) -> dict:
@@ -174,11 +179,36 @@ def daemon_log_tail(limit: int) -> dict:
     return {"total_available": len(lines), "lines": lines[-limit:]}
 
 
+class RespawnBackoff:
+    """Space out start attempts, in heartbeats, while the daemon keeps failing.
+
+    Gaps are 1, 2, 4, 8 and then MAX_RESPAWN_TICKS. Seeing a live daemon resets
+    it, so recovering from a crash still takes a single heartbeat.
+    """
+
+    def __init__(self) -> None:
+        self._gap = 0
+        self._skip = 0
+
+    def due(self, running: bool) -> bool:
+        if running:
+            self._gap = self._skip = 0
+            return False
+        if self._skip > 0:
+            self._skip -= 1
+            return False
+        self._gap = min(max(self._gap * 2, 1), MAX_RESPAWN_TICKS)
+        self._skip = self._gap - 1
+        return True
+
+
 async def supervise_daemon(stop: asyncio.Event, config_path: str = "", logger=None) -> None:
     """Keep one daemon alive while the owning MCP session exists."""
+    backoff = RespawnBackoff()
     while not stop.is_set():
         try:
-            start_daemon(config_path)
+            if backoff.due(daemon_running()):
+                start_daemon(config_path)
         except Exception as exc:  # noqa: BLE001
             if logger:
                 logger.error("sessions: start broker daemon: %s", exc)

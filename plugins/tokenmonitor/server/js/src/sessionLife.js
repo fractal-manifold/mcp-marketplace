@@ -14,6 +14,8 @@ export const HEARTBEAT_MS = 5_000;
 export const STALE_AFTER_MS = 30_000;
 export const IDLE_GRACE_MS = 10_000;
 const MAX_DAEMON_LOG_BYTES = 2 * 1024 * 1024;
+// Longest gap between daemon start attempts, in heartbeats (60 s).
+const MAX_RESPAWN_TICKS = 12;
 
 export function runtimeDir(env = process.env) {
   if ((env.TMON_RUNTIME_DIR || "").trim()) return env.TMON_RUNTIME_DIR.trim();
@@ -129,6 +131,22 @@ export function startDaemon(entryPath, configPath = "") {
     child.unref();
   } finally {
     closeSync(logFd);
+  }
+}
+
+// Spaces out start attempts, counted in heartbeats, while the daemon keeps
+// failing: 1, 2, 4, 8 and then every MAX_RESPAWN_TICKS. Seeing a live daemon
+// resets it, so recovering from a crash still takes a single heartbeat.
+export class RespawnBackoff {
+  #gap = 0;
+  #skip = 0;
+
+  due(running) {
+    if (running) { this.#gap = this.#skip = 0; return false; }
+    if (this.#skip > 0) { this.#skip--; return false; }
+    this.#gap = Math.min(Math.max(this.#gap * 2, 1), MAX_RESPAWN_TICKS);
+    this.#skip = this.#gap - 1;
+    return true;
   }
 }
 

@@ -23,6 +23,8 @@ const (
 	staleAfter        = 30 * time.Second
 	idleGrace         = 10 * time.Second
 	maxDaemonLogBytes = 2 << 20
+	// Longest gap between daemon start attempts, in heartbeats (60 s).
+	maxRespawnTicks = 12
 )
 
 // RuntimeDir is deliberately identical in Go, Python and JavaScript. A daemon
@@ -243,7 +245,11 @@ func StartDaemon(configPath string) error {
 	if err := cmd.Start(); err != nil {
 		return err
 	}
-	return cmd.Process.Release()
+	// Reap the daemon when it exits. Process.Release does not wait on Unix, so
+	// every failed start would stay a zombie for as long as this session lives,
+	// and a killed daemon's zombie would still look alive to processAlive.
+	go func() { _ = cmd.Wait() }()
+	return nil
 }
 
 // DaemonLogTail exposes the detached broker's bounded on-disk log to every MCP
@@ -268,11 +274,38 @@ func DaemonLogTail(limit int) ([]string, int, error) {
 	return lines, total, nil
 }
 
+// respawnBackoff spaces out start attempts, counted in heartbeats, while the
+// daemon keeps failing (e.g. a foreign process owns the port): 1, 2, 4, 8 and
+// then every maxRespawnTicks. Seeing a live daemon resets it, so recovering
+// from a crash still takes a single heartbeat.
+type respawnBackoff struct {
+	gap  int
+	skip int
+}
+
+func (b *respawnBackoff) due(running bool) bool {
+	if running {
+		*b = respawnBackoff{}
+		return false
+	}
+	if b.skip > 0 {
+		b.skip--
+		return false
+	}
+	b.gap = min(max(b.gap*2, 1), maxRespawnTicks)
+	b.skip = b.gap - 1
+	return true
+}
+
 // Supervise keeps the daemon invariant true while at least this session is
 // alive. It recovers a crashed daemon without requiring the user to open a new
 // CLI/UI session; the singleton lock makes concurrent supervisors harmless.
 func Supervise(ctx context.Context, configPath string, logf func(string, ...any)) {
+	var backoff respawnBackoff
 	ensure := func() {
+		if !backoff.due(DaemonRunning()) {
+			return
+		}
 		if err := StartDaemon(configPath); err != nil && logf != nil {
 			logf("sessions: start broker daemon: %v", err)
 		}

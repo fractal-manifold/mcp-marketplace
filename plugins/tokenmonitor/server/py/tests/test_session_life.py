@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import os
+import subprocess
+import sys
 import time
 
 from tmon_mcp import session_life
@@ -68,3 +70,28 @@ async def test_monitor_stops_after_last_session(tmp_path, monkeypatch):
         shutdown, poll_seconds=0.005, idle_grace=0.01, stale_after=0.1
     )
     assert shutdown.is_set()
+
+
+def test_respawn_backoff():
+    b = session_life.RespawnBackoff()
+    assert [t for t in range(40) if b.due(False)] == [0, 1, 3, 7, 15, 27, 39]
+    assert not b.due(True)
+    assert b.due(False)
+
+
+def test_exited_daemon_is_reaped(tmp_path, monkeypatch):
+    monkeypatch.setenv("TMON_RUNTIME_DIR", str(tmp_path))
+    pids = []
+    real_popen = subprocess.Popen
+
+    def fake_popen(argv, **kwargs):
+        proc = real_popen([sys.executable, "-c", "raise SystemExit(1)"], **kwargs)
+        pids.append(proc.pid)
+        return proc
+
+    monkeypatch.setattr(session_life.subprocess, "Popen", fake_popen)
+    session_life.start_daemon()
+    deadline = time.time() + 5
+    while session_life._process_alive(pids[0]) and time.time() < deadline:
+        time.sleep(0.02)
+    assert not session_life._process_alive(pids[0])

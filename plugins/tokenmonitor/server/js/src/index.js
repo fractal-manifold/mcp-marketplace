@@ -24,7 +24,9 @@ import { Publisher as MdnsPublisher } from "./mdns.js";
 import { Tailer, TailerController } from "./serialTailer.js";
 import { LeaseManager, NopController } from "./usbprov/lease.js";
 import { PanelGenerator } from "./panelGenerator.js";
-import { acquireDaemonLock, createLease, startDaemon, waitForNoSessions } from "./sessionLife.js";
+import {
+  RespawnBackoff, acquireDaemonLock, createLease, daemonRunning, startDaemon, waitForNoSessions,
+} from "./sessionLife.js";
 
 const ENTRY_PATH = fileURLToPath(import.meta.url);
 
@@ -250,9 +252,13 @@ async function runMCP(cfg, logs, logger, configErr = null, configPath = "") {
   let daemonSupervisor = null;
   try {
     sessionLease = createLease();
-    startDaemon(ENTRY_PATH, configPath);
+    const backoff = new RespawnBackoff();
+    const ensureDaemon = () => {
+      if (backoff.due(daemonRunning())) startDaemon(ENTRY_PATH, configPath);
+    };
+    ensureDaemon();
     daemonSupervisor = setInterval(() => {
-      try { startDaemon(ENTRY_PATH, configPath); }
+      try { ensureDaemon(); }
       catch (e) { logger.error(`sessions: start broker daemon: ${e.message}`); }
     }, 5_000);
     daemonSupervisor.unref?.();
