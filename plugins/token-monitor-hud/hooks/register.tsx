@@ -17,6 +17,7 @@ import {
   spendRate,
 } from './forecast'
 import { fetchAntigravity } from './providers/antigravity'
+import { fetchClaude, subscriptionAuth } from './providers/claude'
 import { fetchCodex } from './providers/codex'
 import type { Fetched } from './providers/common'
 
@@ -25,6 +26,7 @@ const ALERTS = [80, 95] // toast when a window crosses these %
 const TICK_MS = 30_000 // keeps the reset countdowns ticking, and checks what is due
 const POLL_MS = 5 * 60_000 // Codex / Antigravity, while all is well
 const ABSENT_RETRY_MS = 15 * 60_000 // not signed in, or signed out: look again this often
+const CLAIM_MS = 60_000 // how long the other sessions wait for the one asking about Fable
 const PANE_REFRESH_MS = 60_000 // opening the pane refreshes, at most this often
 
 const snapshot = atom({ plugin: 'token-monitor-hud', key: 'snapshot' } as const, null)
@@ -92,21 +94,30 @@ async function ingest($: EngineInterface, snap: Snapshot) {
   await alert($, snap.windows, '')
 }
 
-// ---------- Codex and Antigravity, from their own sign-ins ----------
+// ---------- Fable from the session's sign-in, Codex and Antigravity from their own ----------
 
-const PROVIDERS: readonly ProviderId[] = ['codex', 'antigravity']
-const NAME: Record<ProviderId, string> = { codex: 'Codex', antigravity: 'Antigravity' }
-const TAG: Record<ProviderId, string> = { codex: 'codex', antigravity: 'agy' }
+const PROVIDERS: readonly ProviderId[] = ['claude', 'codex', 'antigravity']
+const OPTION: Record<ProviderId, string> = { claude: 'fable', codex: 'codex', antigravity: 'antigravity' }
+const NAME: Record<ProviderId, string> = { claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity' }
+const TAG: Record<ProviderId, string> = { claude: 'claude', codex: 'codex', antigravity: 'agy' }
 const LOGIN_HINT: Record<ProviderId, string> = {
+  claude: 'run /login',
   codex: 'run `codex login`',
   antigravity: 'open agy to refresh its sign-in',
 }
 
-const enabled = (options: PluginOptions) => PROVIDERS.filter(p => options[p] !== false)
+const enabled = (options: PluginOptions) => PROVIDERS.filter(p => options[OPTION[p]] !== false)
 
-/** The readings to show: enabled providers that are signed in on this machine. */
+/** The other providers to show: enabled and signed in on this machine. */
 const shown = (list: ProviderReading[], options: PluginOptions) =>
-  enabled(options).flatMap(p => list.filter(r => r.provider === p && r.status !== 'absent'))
+  enabled(options).flatMap(p => list.filter(r => p !== 'claude' && r.provider === p && r.status !== 'absent'))
+
+/** Claude's own reading (the Fable window), when the option is on. */
+const claudeExtra = (list: ProviderReading[], options: PluginOptions) =>
+  enabled(options).includes('claude') ? list.find(r => r.provider === 'claude') : undefined
+
+/** The session's windows and Fable's: only those this plan has. */
+const claudeWindows = (snap: Snapshot, extra: ProviderReading | undefined) => [...snap.windows, ...(extra?.windows ?? [])]
 
 function nextReading(prev: ProviderReading | undefined, provider: ProviderId, fetched: Fetched, now: number): ProviderReading {
   // A check that failed outright says nothing about the sign-in: a provider
@@ -132,28 +143,54 @@ function nextReading(prev: ProviderReading | undefined, provider: ProviderId, fe
   }
 }
 
+const isDue = (r: ProviderReading, now: number, force: boolean) =>
+  now >= r.nextAt ||
+  (force && r.status !== 'rate_limited' && r.status !== 'absent' && now - r.checkedAt >= PANE_REFRESH_MS)
+
+/**
+ * Fable's reading, shared by every session through $.store: Anthropic limits
+ * this endpoint, so with many sessions open only one asks per period (it claims
+ * the turn first) and the rest take its reading, back-off included.
+ */
+async function sharedClaude($: EngineInterface, prev: ProviderReading | undefined, now: number, force: boolean) {
+  const auth = await subscriptionAuth($)
+  if (auth === undefined) return nextReading(prev, 'claude', { status: 'absent' }, now)
+  const held = await $.store.get('claude', { isVersioned: true })
+  const last = held.value as ProviderReading | undefined
+  if (last && !isDue(last, now, force)) return last
+  const claim: ProviderReading = {
+    ...(last ?? { provider: 'claude', status: 'unavailable', windows: [] }),
+    checkedAt: now,
+    nextAt: now + CLAIM_MS,
+  }
+  const { isSet } = await $.store.set('claude', claim, { ifVersion: held.version })
+  if (!isSet) return claim // another session has the turn: look again when it's done
+  const got = await fetchClaude($, auth, now).catch((): Fetched => ({ status: 'unavailable' }))
+  const reading = nextReading(last, 'claude', got, now)
+  await $.store.set('claude', reading)
+  return reading
+}
+
 /** Asks the provider if it is due; resolves the reading it wrote, or undefined when it wasn't due. */
 async function refresh($: EngineInterface, p: ProviderId, force: boolean): Promise<ProviderReading | undefined> {
   const now = await $.clock.now()
   const prev = (await read($, providers)).find(r => r.provider === p)
-  const due =
-    !prev ||
-    now >= prev.nextAt ||
-    (force && prev.status !== 'rate_limited' && prev.status !== 'absent' && now - prev.checkedAt >= PANE_REFRESH_MS)
-  if (!due) return undefined
-  let got: Fetched
+  if (prev && !isDue(prev, now, force)) return undefined
+  let reading: ProviderReading
   try {
-    got = p === 'codex' ? await fetchCodex($, now) : await fetchAntigravity($, now)
+    reading =
+      p === 'claude'
+        ? await sharedClaude($, prev, now, force)
+        : nextReading(prev, p, p === 'codex' ? await fetchCodex($, now) : await fetchAntigravity($, now), now)
   } catch {
-    got = { status: 'unavailable' }
+    reading = nextReading(prev, p, { status: 'unavailable' }, now)
   }
-  const reading = nextReading(prev, p, got, now)
   await update($, providers, list =>
     [...list.filter(r => r.provider !== p), reading].sort((a, b) => PROVIDERS.indexOf(a.provider) - PROVIDERS.indexOf(b.provider)),
   )
-  if (got.windows) {
-    await update($, samples, list => addSamples(list, got.windows ?? [], now))
-    await alert($, got.windows, `${NAME[p]} `)
+  if (reading.fetchedAt !== undefined && reading.fetchedAt !== prev?.fetchedAt) {
+    await update($, samples, list => addSamples(list, reading.windows, now))
+    await alert($, reading.windows, p === 'claude' ? '' : `${NAME[p]} `)
   }
   return reading
 }
@@ -203,6 +240,18 @@ const heading = (r: ProviderReading) => NAME[r.provider] + (r.tier && r.tier !==
 
 // ---------- text report ----------
 
+const NO_WINDOWS = 'No rate-limit windows yet: they come with the first reply (an API key has none)'
+
+/** No Claude window so far, and the session isn't known to be one that never has any (an API key). */
+const awaitsQuota = (snap: Snapshot, extra: ProviderReading | undefined) =>
+  claudeWindows(snap, extra).length === 0 && extra?.status !== 'absent'
+
+/** Says so when the Fable window shown is an old one; nothing when there is none to show. */
+const staleLine = (extra: ProviderReading | undefined, now: number) => {
+  const status = extra && extra.windows.length > 0 ? statusLine(extra, now) : undefined
+  return status && `Fable: ${status}`
+}
+
 const windowLines = (w: Window, list: Sample[], now: number) => {
   const f = forecast(w, list, now)
   return [
@@ -212,13 +261,21 @@ const windowLines = (w: Window, list: Sample[], now: number) => {
 }
 
 /** The pane's content as plain text, for surfaces without panes. */
-export function report(snap: Snapshot | null, others: ProviderReading[], list: Sample[], now: number): string {
+export function report(
+  snap: Snapshot | null,
+  extra: ProviderReading | undefined,
+  others: ProviderReading[],
+  list: Sample[],
+  now: number,
+): string {
   const lines = ['TokenMonitor']
   if (!snap) lines.push('Claude: waiting for the first API response.')
   else {
     lines.push('Claude')
-    if (snap.windows.length === 0) lines.push('No rate-limit windows yet: they come with the first reply (an API key has none)')
-    for (const w of snap.windows) lines.push(...windowLines(w, list, now))
+    if (awaitsQuota(snap, extra)) lines.push(NO_WINDOWS)
+    for (const w of claudeWindows(snap, extra)) lines.push(...windowLines(w, list, now))
+    const stale = staleLine(extra, now)
+    if (stale) lines.push(`   ${stale}`)
     const ctx = snap.ctxPercent ?? 0
     lines.push(`${dot(ctx)} ctx ${bar(ctx, 10)} ${snap.ctxPercent ?? '–'}% (${fmtTokens(snap.ctxTokens)} / ${fmtTokens(snap.ctxWindow)})`)
     const spend = spendLine(snap, list, now)
@@ -276,8 +333,8 @@ export const register: Register = (on, options) => {
     }
     // Surfaces that place no pane (the mobile app) get the report as text
     const fresh = await pollAll($, options, true)
-    const others = shown(latest(await read($, providers), fresh), options)
-    return { text: report(await read($, snapshot), others, await read($, samples), await $.clock.now()) }
+    const all = latest(await read($, providers), fresh)
+    return { text: report(await read($, snapshot), claudeExtra(all, options), shown(all, options), await read($, samples), await $.clock.now()) }
   })
 
   // ---------- compact band above the prompt ----------
@@ -288,8 +345,14 @@ export const register: Register = (on, options) => {
     const { Box, Text } = $.ui.resolve(e)
     const now = await $.clock.now()
     const list = await read($, samples)
-    const narrow = (e.props.bodyColumns ?? 80) < 70
-    const others = shown(await read($, providers), options).filter(r => r.windows.length > 0)
+    const columns = e.props.bodyColumns ?? 80
+    const narrow = columns < 70
+    const all = await read($, providers)
+    const others = shown(all, options).filter(r => r.windows.length > 0)
+    const extra = claudeExtra(all, options)
+    const windows = claudeWindows(snap, extra)
+    // a third window takes its room from the bars
+    const claudeBar = windows.length < 3 ? (narrow ? 6 : 10) : columns >= 110 ? 10 : columns >= 95 ? 5 : 0
 
     const part = (w: Window, barW: number) => {
       const r = resetIn(w, now)
@@ -307,8 +370,8 @@ export const register: Register = (on, options) => {
 
     const claudeRow = (
       <Box key="claude" flexDirection="row" columnGap={2}>
-        {snap.windows.length === 0 && <Text dimColor>quota: no reading yet</Text>}
-        {snap.windows.map(w => part(w, narrow ? 6 : 10))}
+        {awaitsQuota(snap, extra) && <Text dimColor>quota: no reading yet</Text>}
+        {windows.map(w => part(w, claudeBar))}
         {snap.ctxPercent !== undefined && <Text color={colorFor(snap.ctxPercent)}>{`ctx ${snap.ctxPercent}%`}</Text>}
         {snap.usd !== undefined && !narrow && <Text dimColor>{`$${snap.usd.toFixed(2)}`}</Text>}
       </Box>
@@ -336,7 +399,9 @@ export const register: Register = (on, options) => {
     const { Box, Text } = $.ui.resolve(e)
     const snap = await read($, snapshot)
     const list = await read($, samples)
-    const others = shown(await read($, providers), options)
+    const all = await read($, providers)
+    const others = shown(all, options)
+    const extra = claudeExtra(all, options)
     const now = await $.clock.now()
     const barW = Math.max(10, Math.min(40, (e.props.bodyColumns ?? 40) - 14))
 
@@ -360,8 +425,9 @@ export const register: Register = (on, options) => {
     ) : (
       <Box key="claude" flexDirection="column" rowGap={1}>
         <Text weight="semibold">Claude</Text>
-        {snap.windows.length === 0 && <Text dimColor>No rate-limit windows yet: they come with the first reply (an API key has none)</Text>}
-        {snap.windows.map(windowRow)}
+        {awaitsQuota(snap, extra) && <Text dimColor>{NO_WINDOWS}</Text>}
+        {claudeWindows(snap, extra).map(windowRow)}
+        {staleLine(extra, now) !== undefined && <Text dimColor>{staleLine(extra, now)}</Text>}
         <Box flexDirection="column">
           <Box flexDirection="row" columnGap={1}>
             <Text weight="semibold">ctx</Text>

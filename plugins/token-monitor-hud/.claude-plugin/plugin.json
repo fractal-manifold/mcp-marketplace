@@ -13,6 +13,12 @@
   "icon": "./.claude-plugin/icon.png",
   "types": "./types/index.d.ts",
   "userConfig": {
+    "fable": {
+      "type": "boolean",
+      "title": "Show Fable",
+      "description": "Ask api.anthropic.com for your weekly Fable limit every 5 minutes (one request for all your open sessions), with this session's sign-in. Shown only if your plan has that limit. Off: nothing is requested.",
+      "default": true
+    },
     "codex": {
       "type": "boolean",
       "title": "Show Codex",

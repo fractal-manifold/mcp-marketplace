@@ -1,7 +1,7 @@
 # token-monitor-hud
 
 The TokenMonitor desk display, inside Claude Code. A band above the prompt shows your
-Claude 5-hour and 7-day subscription windows as colour-coded bars (green < 60 %,
+Claude 5-hour, 7-day and Fable (weekly) subscription windows as colour-coded bars (green < 60 %,
 yellow < 85 %, red ≥ 85 %), the time to each reset, where each window will be at reset
 if you keep this pace, context-window fill and session cost. Below it, your
 **Codex** and **Antigravity** quotas get a row each, if those CLIs are signed in on this
@@ -40,11 +40,14 @@ Requires Claude Code 2.1.287 or later.
 | Provider | Read from | Requested from | When |
 |---|---|---|---|
 | Claude | `$.session.usage()` and each API response, the same figures as Claude Code's status line | nothing | as they change |
+| Claude's Fable limit | the session's own sign-in, held by Claude Code: the mod never sees the token | `api.anthropic.com/api/oauth/usage` | every 5 min, once for all your open sessions |
 | Codex | `$CODEX_HOME/auth.json`, else `~/.codex/auth.json` | `chatgpt.com/backend-api/wham/usage` | every 5 min, only if that file exists |
 | Antigravity | agy's token in the OS keyring (`secret-tool` on Linux, the Keychain via `security` on macOS) | `daily-cloudcode-pa.googleapis.com` (`loadCodeAssist`, `retrieveUserQuotaSummary`) | every 5 min, only if agy is signed in |
 
 These are the same requests the TokenMonitor broker makes. The mod:
 
+- shows only the windows your plan has: no Fable without a Fable limit, no Codex 5-hour
+  window where Codex reports only a weekly one.
 - only ever reads the Codex and agy tokens. It never refreshes or writes them; Codex
   and agy own them. An expired sign-in shows as "sign-in expired" with the command
   that fixes it.
@@ -63,10 +66,11 @@ shows context and cost only.
 
 ## Options
 
-Both are on by default and can be changed in `/config`:
+All are on by default and can be changed in `/config`:
 
 | Option | Off means |
 |---|---|
+| `fable` | the Fable limit is not requested or shown |
 | `codex` | `auth.json` is not read and chatgpt.com is never asked |
 | `antigravity` | the keyring is not read and Google is never asked |
 

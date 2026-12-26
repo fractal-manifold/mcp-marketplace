@@ -2,6 +2,7 @@ import { expect, test } from 'claude-code/testing'
 import type { TestBody } from 'claude-code/testing'
 
 import { antigravityWindows, normalizeKeyringToken } from './providers/antigravity'
+import { fableWindows } from './providers/claude'
 import { codexWindows, parseCodexAuth } from './providers/codex'
 
 const T0 = Date.parse('2026-10-23T10:00:00Z')
@@ -43,8 +44,12 @@ type Machine = {
   /** the keyring tool fails to run (a locked keyring timing out) */
   keyringFails?: boolean
   http?: (url: string) => Http
+  /** how the session is signed in; none unless given */
+  auth?: 'bearer' | 'api-key'
+  /** the mod's $.store, shared by the sessions of a test */
+  store?: Map<string, { value: unknown; version: number }>
 }
-type Sent = { url: string; headers: Record<string, string>; body?: string }
+type Sent = { url: string; headers: Record<string, string>; body?: string; auth?: string }
 
 /** The engine beneath the mod, with this machine's files, keyring and network. */
 function engine(on: Parameters<TestBody>[1], m: Machine, clock: { now: number; usage?: [number, number]; ticks?: number }) {
@@ -82,8 +87,18 @@ function engine(on: Parameters<TestBody>[1], m: Machine, clock: { now: number; u
     const found = m.keyring !== undefined
     return { value: { exitCode: found ? 0 : 1, stdout: m.keyring ?? '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
+  on('session.authorize', () => ({ value: m.auth ? { handle: 'HANDLE', kind: m.auth } : null }))
+  const store = m.store ?? new Map<string, { value: unknown; version: number }>()
+  on('store.get', (_, e) => store.get(e.key) ?? { value: undefined, version: 0 })
+  on('store.set', (_, e) => {
+    const version = store.get(e.key)?.version ?? 0
+    const { ifVersion } = e as { ifVersion?: number }
+    if (ifVersion !== undefined && ifVersion !== version) return { value: { isSet: false, version } }
+    store.set(e.key, { value: e.value, version: version + 1 })
+    return { value: { isSet: true, version: version + 1 } }
+  })
   on('http.fetch', (_, e) => {
-    sent.push({ url: e.url, headers: e.init?.headers ?? {}, body: e.init?.body })
+    sent.push({ url: e.url, headers: e.init?.headers ?? {}, body: e.init?.body as string | undefined, auth: e.init?.auth })
     const r = m.http?.(e.url) ?? { status: 404, body: {} }
     const status = r.status
     return { value: { status, ok: status >= 200 && status < 300, headers: r.headers ?? {}, text: JSON.stringify(r.body) } }
@@ -172,6 +187,92 @@ test('a toast fires once per crossing, survives a restart, and comes back after 
   clock.now = T0 + 60 * 60_000
   await $.session.measure({ ...usage(81, 19), changed: ['rateLimits'] })
   expect(at(0)).toBe(2)
+})
+
+// ---------- Fable ----------
+
+const OAUTH = {
+  five_hour: { utilization: 40 },
+  limits: [
+    { kind: 'weekly_all', percent: 18 },
+    { kind: 'weekly_scoped', percent: 71, resets_at: '2026-10-26T10:00:00Z', scope: { model: { display_name: 'Fable' } } },
+  ],
+}
+
+test('fable mapping: the weekly_scoped limit of that model, or none', () => {
+  expect(fableWindows(OAUTH).map(w => [w.label, w.percentUsed, w.resetsAt])).toEqual([['Fable', 71, '2026-10-26T10:00:00Z']])
+  expect(fableWindows({ limits: [{ kind: 'weekly_scoped', percent: 9, scope: { model: { display_name: 'Other' } } }] })).toEqual([])
+  expect(fableWindows({ limits: null })).toEqual([])
+})
+
+test('Fable joins the Claude row, asked once for all sessions, with the token left to the engine', async ($, on) => {
+  const store: Machine['store'] = new Map()
+  const clock = { now: T0 }
+  const { sent } = engine(on, { auth: 'bearer', store, http: () => ({ status: 200, body: OAUTH }) }, clock)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const text = await textReport($)
+  expect(text).toContain('Fable ███████░░░ 71%')
+  expect(sent.map(s => [s.url, s.auth])).toEqual([['https://api.anthropic.com/api/oauth/usage', 'HANDLE']])
+  expect(Object.keys(sent[0]?.headers ?? {})).not.toContain('Authorization')
+
+  const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect((await band.find({ type: 'Text', text: 'Fable' }))?.text).toBe('Fable')
+  expect(await band.find({ type: 'Text', text: 'claude' })).toBeUndefined()
+  await band.unmount()
+
+  // 6 min on, another session has just asked: this one takes its reading
+  clock.now = T0 + 6 * 60_000
+  const held = store.get('claude')!
+  const theirs = { ...(held.value as { windows: object[] }), checkedAt: clock.now, fetchedAt: clock.now, nextAt: clock.now + 300_000 }
+  theirs.windows = [{ ...theirs.windows[0], percentUsed: 73 }]
+  store.set('claude', { value: theirs, version: held.version + 1 })
+  expect(await textReport($)).toContain('73%')
+  expect(sent.length).toBe(1)
+})
+
+test('a plan without the Fable limit shows none, and an API key asks nothing and waits for no quota', async ($, on) => {
+  const m: Machine = { auth: 'bearer', http: () => ({ status: 200, body: { limits: [] } }) }
+  const clock = { now: T0 }
+  const { sent } = engine(on, m, clock)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  expect(await textReport($)).not.toContain('Fable')
+  expect(sent.length).toBe(1)
+
+  m.auth = 'api-key'
+  clock.now = T0 + 6 * 60_000
+  await textReport($)
+  expect(sent.length).toBe(1)
+  await $.session.measure({ ...usage(0, 0), rateLimits: [], changed: ['rateLimits'] })
+  const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await band.find({ type: 'Text', text: /no reading yet/ })).toBeUndefined()
+  await band.unmount()
+})
+
+test('a 429 on Fable keeps the last reading and says how old it is', async ($, on) => {
+  let limited = false
+  const clock = { now: T0 }
+  const { sent } = engine(
+    on,
+    { auth: 'bearer', http: () => (limited ? { status: 429, body: {}, headers: { 'retry-after': '900' } } : { status: 200, body: OAUTH }) },
+    clock,
+  )
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await textReport($)
+  limited = true
+  clock.now = T0 + 6 * 60_000
+  const text = await textReport($)
+  expect(text).toContain('71%')
+  expect(text).toContain('Fable: rate limited, retrying in 15m · reading from 6m ago')
+  clock.now = T0 + 15 * 60_000
+  await textReport($)
+  expect(sent.length).toBe(2)
+})
+
+test('with the fable option off, nothing is asked', { options: { fable: false } }, async ($, on) => {
+  const { sent } = engine(on, { auth: 'bearer', http: () => ({ status: 200, body: OAUTH }) }, { now: T0 })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  expect(await textReport($)).not.toContain('Fable')
+  expect(sent.length).toBe(0)
 })
 
 // ---------- Codex ----------

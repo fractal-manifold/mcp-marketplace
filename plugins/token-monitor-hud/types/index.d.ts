@@ -21,7 +21,8 @@ export type Snapshot = {
   usd?: number
 }
 
-export type ProviderId = 'codex' | 'antigravity'
+/** `claude` holds only what the session's own figures leave out: the Fable window. */
+export type ProviderId = 'claude' | 'codex' | 'antigravity'
 
 /**
  * - `ok`: fresh windows
