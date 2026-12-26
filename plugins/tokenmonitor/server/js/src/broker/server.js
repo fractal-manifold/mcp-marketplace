@@ -785,7 +785,16 @@ function handleDeviceSync({ cfg, cache, state, registry, logger, deviceID }, req
       }
     }
     if (dev.pending && observed < dev.pending.payload.version) {
-      if (!active || active.length !== 32) return finishErr(500, "broker config invalid");
+      // Sealed with the PSK that authenticated this request — the key the
+      // response signature uses, normally the active one. A device signing
+      // with the pending key either is probing a candidate (reads only the
+      // plaintext version) or already holds that key for good, and then a
+      // blob sealed with the active key is one it can never open: a rotation
+      // taken under version N whose pending was renumbered before the device
+      // acknowledged N stuck every later pending (an OTA included) behind a
+      // failed GCM tag, forever. Mirrors Go/Py; compat/SECURITY.md ("Response").
+      const encKey = pskAt([active, pending], res2.pskIndex);
+      if (!encKey || encKey.length !== 32) return finishErr(500, "broker config invalid");
       const pt = Buffer.from(pendingPayloadJSON(dev.pending.payload, dev.active.payload.broker_url, fwHdr), "utf8");
       const ver = dev.pending.payload.version;
       // Gate the GCM wire format on the LIVE firmware version, never on
@@ -793,7 +802,7 @@ function handleDeviceSync({ cfg, cache, state, registry, logger, deviceID }, req
       // get GCM even though its stored config predates it. Below the gate (or
       // header absent) → legacy AES-CTR, unchanged.
       if (gcmFwGate(fwHdr)) {
-        const { nonce, ciphertext } = encryptPendingGCM(active, pt, ver);
+        const { nonce, ciphertext } = encryptPendingGCM(encKey, pt, ver);
         out.pending = {
           version: ver,
           enc: "gcm",
@@ -801,7 +810,7 @@ function handleDeviceSync({ cfg, cache, state, registry, logger, deviceID }, req
           payload_b64: ciphertext.toString("base64"),
         };
       } else {
-        const { nonce, ciphertext } = encryptPending(active, pt);
+        const { nonce, ciphertext } = encryptPending(encKey, pt);
         out.pending = {
           version: ver,
           nonce_b64: nonce.toString("base64"),

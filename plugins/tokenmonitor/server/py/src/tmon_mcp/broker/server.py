@@ -1196,7 +1196,17 @@ async def _handle_device_sync(req: web.Request) -> web.Response:
             resp_body["broker_version"] = u.current
             resp_body["broker_latest"] = u.latest
         if dev.pending is not None and observed < dev.pending.payload.version:
-            if active is None or len(active) != 32:
+            # Sealed with the PSK that authenticated this request — the key
+            # the response signature uses, normally the active one. A device
+            # signing with the pending key either is probing a candidate (reads
+            # only the plaintext version) or already holds that key for good,
+            # and then a blob sealed with the active key is one it can never
+            # open: a rotation taken under version N whose pending was
+            # renumbered before the device acknowledged N stuck every later
+            # pending (an OTA included) behind a failed GCM tag, forever.
+            # Mirror of Go's handleDeviceSync; compat/SECURITY.md ("Response").
+            enc_key = _psk_at([active, pending], res.psk_index)
+            if enc_key is None or len(enc_key) != 32:
                 status_to_record = 500
                 return _error(500, "broker config invalid")
             pt = _pending_payload_json(
@@ -1209,7 +1219,7 @@ async def _handle_device_sync(req: web.Request) -> web.Response:
             # an unparseable / absent header) gets the legacy 16-byte-IV CTR
             # blob. dev builds "0.9.0-dev.<ts>" pass the gate (same code).
             if reg_crypto.gcm_fw_gate_open(req.headers.get("X-Tmon-Fw-Version", "")):
-                nonce, ct = reg_crypto.encrypt_pending_gcm(active, pt, pending_version)
+                nonce, ct = reg_crypto.encrypt_pending_gcm(enc_key, pt, pending_version)
                 resp_body["pending"] = {
                     "version": pending_version,
                     "enc": "gcm",
@@ -1217,7 +1227,7 @@ async def _handle_device_sync(req: web.Request) -> web.Response:
                     "payload_b64": base64.b64encode(ct).decode("ascii"),
                 }
             else:
-                nonce, ct = reg_crypto.encrypt_pending(active, pt)
+                nonce, ct = reg_crypto.encrypt_pending(enc_key, pt)
                 resp_body["pending"] = {
                     "version": pending_version,
                     "nonce_b64": base64.b64encode(nonce).decode("ascii"),

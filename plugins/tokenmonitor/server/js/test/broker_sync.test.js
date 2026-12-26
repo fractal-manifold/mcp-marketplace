@@ -462,3 +462,66 @@ for (const [name, fw, otaFail] of [
 function silentLogger() {
   return { info: () => {}, warn: () => {}, error: () => {} };
 }
+
+// The pending is sealed with the PSK that authenticated the poll. Mirror of
+// Go's TestDeviceSync_PendingSealedWithKeyThatAuthenticated and the Py test of
+// the same name: a device that took a rotation under version N, whose pending
+// was renumbered before it acknowledged N, signs with the new key — and used
+// to get every later pending sealed with the old one, failing its GCM tag
+// check forever (02c4777c, 2026-11-25). compat/SECURITY.md ("Response").
+test("device-sync seals the pending with the key that authenticated the poll", async () => {
+  const { dir, reg } = newReg();
+  const NEW_HEX = "bb".repeat(32);
+  const NEW = Buffer.from(NEW_HEX, "hex");
+  const signed = (psk, observed) => {
+    const ts = String(Math.floor(Date.now() / 1000));
+    const nonce = Math.random().toString(16).slice(2).padEnd(16, "0").slice(0, 16) + "fedcba9876543210";
+    const path = `/device/${DEVID}/sync`;
+    return {
+      "x-tmon-timestamp": ts, "x-tmon-nonce": nonce, "x-tmon-device": DEVID,
+      "x-tmon-config-version": String(observed), "x-tmon-fw-version": "1.0.1",
+      "x-tmon-signature": auth.computeSignature(psk, "GET", path, ts, nonce, DEVID, String(observed)),
+    };
+  };
+  const poll = async (handler, psk, observed) => {
+    const res = new FakeRes();
+    await dispatch(handler, makeReq("GET", `/device/${DEVID}/sync`, signed(psk, observed)), res);
+    assert.equal(res.statusCode, 200, res.body);
+    return JSON.parse(res.body).pending;
+  };
+  const open = (p, psk) => JSON.parse(decryptPendingGCM(
+    psk, Buffer.from(p.nonce_b64, "base64"), Buffer.from(p.payload_b64, "base64"), p.version).toString("utf8"));
+  try {
+    reg.register(DEVID, { ..._testing.emptyPayload(), broker_url: "http://x", psk_hex: PSK_HEX, city: "Madrid" });
+    const taken = reg.setPending(DEVID, { ..._testing.emptyPayload(), psk_hex: NEW_HEX }).pending.payload.version;
+    const handler = createHandler({
+      cfg: makeCfg(), cache: new auth.NonceCache(300), state: new State(),
+      fwLogs: null, registry: reg, logger: silentLogger(),
+    });
+
+    // An ordinary poll gets the rotation sealed with the ACTIVE key.
+    let p = await poll(handler, PSK, 1);
+    assert.ok(p, "rotation offered");
+    assert.equal(open(p, PSK).psk_hex, NEW_HEX);
+
+    // Renumbered before the device acknowledges the number it took.
+    reg.setPending(DEVID, { ..._testing.emptyPayload(), city: "Paris" });
+
+    // The device, on the new key, reports that number.
+    p = await poll(handler, NEW, taken);
+    assert.ok(p && p.version > taken, "pending offered above the device's number");
+    const payload = open(p, NEW); // threw (bad auth tag) before the fix
+    assert.equal(payload.city, "Paris");
+    assert.equal(payload.psk_hex, NEW_HEX);
+    let dev = reg.load(DEVID);
+    assert.equal(dev.active.payload.psk_hex, PSK_HEX, "nothing promotes before the acknowledgement");
+    assert.ok(dev.pending);
+
+    // It re-takes the pending and acknowledges that number: converged.
+    assert.equal(await poll(handler, NEW, p.version), undefined);
+    dev = reg.load(DEVID);
+    assert.equal(dev.pending, null);
+    assert.equal(dev.active.payload.psk_hex, NEW_HEX);
+    assert.equal(dev.active.payload.version, p.version);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

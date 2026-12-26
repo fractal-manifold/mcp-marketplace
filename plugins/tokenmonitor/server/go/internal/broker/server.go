@@ -1247,12 +1247,26 @@ func handleDeviceSync(cfg *config.Config, cache *auth.NonceCache, logger *log.Lo
 		}
 	}
 	if dev.Pending != nil && observed < dev.Pending.Version {
-		// Encrypt the pending payload with the device's *currently active*
-		// PSK. The device decrypts with what it already has, learns the
-		// new key from inside, and only the next rotation needs the new
-		// key. Bricked-broker captures see ciphertext, not the next PSK.
-		if len(active) != 32 {
-			logger.Printf("device %s active PSK not 32 bytes (%d) — cannot encrypt pending", deviceID, len(active))
+		// Encrypt the pending payload with the PSK that authenticated THIS
+		// request — the same key the response signature uses. Normally that
+		// is the active one: the device decrypts with what it already has and
+		// learns the new key from inside. A request signed with the PENDING
+		// key comes from one of two places. Either it is a candidate probe,
+		// which reads only the plaintext version and never decrypts; or the
+		// device already holds the pending key for good, and then a blob
+		// sealed with the active key is one it can never open. That second
+		// case is reachable: the device takes a rotation under version N, the
+		// pending is renumbered before the device acknowledges it (any later
+		// SetPending, e.g. an OTA auto-stage, bumps it), MaybePromote never
+		// sees its exact number, and every later pending — the OTA with it —
+		// failed the device's GCM tag check on every poll, forever. Sealed
+		// with the key it holds, the device re-takes the pending under its
+		// current number, acknowledges that, and MaybePromote converges.
+		// What this does and does not disclose: compat/SECURITY.md
+		// ("Response").
+		encKey := pskAt([][]byte{active, pending}, res.PSKIndex)
+		if len(encKey) != 32 {
+			logger.Printf("device %s PSK not 32 bytes (%d) — cannot encrypt pending", deviceID, len(encKey))
 			writeError(w, http.StatusInternalServerError, "broker config invalid")
 			return
 		}
@@ -1272,9 +1286,9 @@ func handleDeviceSync(cfg *config.Config, cache *auth.NonceCache, logger *log.Lo
 		)
 		if fwSupportsGCM(fwReported) {
 			enc = "gcm"
-			nonce, ct, eerr = registry.EncryptPendingGCM(active, dev.Pending.Version, pt)
+			nonce, ct, eerr = registry.EncryptPendingGCM(encKey, dev.Pending.Version, pt)
 		} else {
-			nonce, ct, eerr = registry.EncryptPending(active, pt)
+			nonce, ct, eerr = registry.EncryptPending(encKey, pt)
 		}
 		if eerr != nil {
 			logger.Printf("pending encrypt %s: %v", deviceID, eerr)

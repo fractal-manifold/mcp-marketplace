@@ -580,3 +580,92 @@ func TestDeviceSync_UpgradeWhileQueuedDropsBrokerURL(t *testing.T) {
 		t.Errorf("a new re-point supersedes the old report: %q", dev.BrokerURLDropped)
 	}
 }
+
+// syncPending polls /sync as the device and returns the decoded pending blob
+// (nil when none), failing on any non-200.
+func syncPending(t *testing.T, ts *httptest.Server, psk []byte, observed uint32) *pendingBlob {
+	t.Helper()
+	resp := signedSyncRequestFW(t, ts, psk, syncTestID, observed, "1.0.1")
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("sync status = %d", resp.StatusCode)
+	}
+	var r syncResponse
+	if err := json.NewDecoder(resp.Body).Decode(&r); err != nil {
+		t.Fatal(err)
+	}
+	return r.Pending
+}
+
+// TestDeviceSync_PendingSealedWithKeyThatAuthenticated pins the fix for a
+// unit stuck on its PSK rotation (02c4777c, 2026-11-25).
+//
+// The device took a rotation under version N and signs with the new key, but
+// the pending was renumbered before it acknowledged N (in the field by an OTA
+// staged on top; here by a setting), so MaybePromote never sees its exact number. The broker used to
+// seal every pending with the ACTIVE key, which the device no longer holds:
+// each poll failed the device's GCM tag check, forever, and the OTA with it.
+// Sealed with the key that authenticated the poll, the device opens it,
+// re-takes it under the current number and acknowledges that — and the
+// rotation promotes. An ordinary poll with the active key still gets a blob
+// sealed with the active key, so a rotation never sends the new key under
+// itself to a device that does not have it yet.
+func TestDeviceSync_PendingSealedWithKeyThatAuthenticated(t *testing.T) {
+	ts, reg := newDeviceSyncServer(t)
+	activeHex, newHex := mustHex(t, 32), mustHex(t, 32)
+	activeKey, _ := hex.DecodeString(activeHex)
+	newKey, _ := hex.DecodeString(newHex)
+	reg.Register(syncTestID, registry.ConfigPayload{PSKHex: activeHex, BrokerURL: "http://x", City: "Madrid"})
+
+	rot, err := reg.SetPending(syncTestID, registry.ConfigPayload{PSKHex: newHex})
+	if err != nil {
+		t.Fatal(err)
+	}
+	taken := rot.Pending.Version // the number the device promotes the rotation under
+
+	// Before anything else: a poll with the active key gets the rotation
+	// sealed with the active key — the new key never travels under itself.
+	p := syncPending(t, ts, activeKey, 1)
+	if p == nil {
+		t.Fatal("rotation pending not offered")
+	}
+	if _, err := registry.DecryptPendingGCM(activeKey, p.Version, mustDecode(t, p.NonceB64), mustDecode(t, p.PayloadB64)); err != nil {
+		t.Fatalf("ordinary poll: blob not sealed with the active key: %v", err)
+	}
+
+	// Renumbered before the device acknowledges it.
+	if _, err := reg.SetPending(syncTestID, registry.ConfigPayload{City: "Paris"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// The device, now on the new key, reports the number it took.
+	p = syncPending(t, ts, newKey, taken)
+	if p == nil {
+		t.Fatal("pending not offered to a device on the pending key")
+	}
+	if p.Version <= taken {
+		t.Fatalf("pending version %d not above the device's %d", p.Version, taken)
+	}
+	pt, err := registry.DecryptPendingGCM(newKey, p.Version, mustDecode(t, p.NonceB64), mustDecode(t, p.PayloadB64))
+	if err != nil {
+		t.Fatalf("a device that signs with the pending key must be able to open the pending: %v", err)
+	}
+	var payload map[string]any
+	json.Unmarshal(pt, &payload)
+	if payload["city"] != "Paris" || payload["psk_hex"] != newHex {
+		t.Errorf("payload = %v, want the renumbered pending (Paris, new key)", payload)
+	}
+	if dev, _ := reg.Load(syncTestID); dev.Active.PSKHex != activeHex || dev.Pending == nil {
+		t.Fatal("nothing may promote before the device acknowledges the current number")
+	}
+
+	// It re-takes the pending and acknowledges that number: the rotation promotes.
+	if p2 := syncPending(t, ts, newKey, p.Version); p2 != nil {
+		t.Errorf("pending still offered after the acknowledgement: v%d", p2.Version)
+	}
+	dev, _ := reg.Load(syncTestID)
+	if dev.Pending != nil || dev.Active.PSKHex != newHex || dev.Active.Version != p.Version {
+		t.Errorf("not converged: active v%d psk-is-new=%v pending=%v",
+			dev.Active.Version, dev.Active.PSKHex == newHex, dev.Pending != nil)
+	}
+}
