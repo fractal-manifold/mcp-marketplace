@@ -1,6 +1,6 @@
 {
   "name": "token-monitor-hud",
-  "version": "1.0.0",
+  "version": "1.0.5",
   "description": "TokenMonitor inside Claude Code: a band above the prompt with your Claude 5h/7d quota bars, reset countdowns, projection, context fill and session cost — plus your Codex and Antigravity quotas when those CLIs are signed in on this machine. No TokenMonitor device needed.",
   "author": {
     "name": "fractal-manifold",

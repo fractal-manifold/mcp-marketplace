@@ -3,8 +3,9 @@
 The TokenMonitor desk display, inside Claude Code. A band above the prompt shows your
 Claude 5-hour and 7-day subscription windows as colour-coded bars (green < 60 %,
 yellow < 85 %, red ≥ 85 %), the time to each reset, where each window will be at reset
-if you keep this pace, context-window fill and session cost. A second row shows your
-**Codex** and **Antigravity** quotas, if those CLIs are signed in on this machine.
+if you keep this pace, context-window fill and session cost. Below it, your
+**Codex** and **Antigravity** quotas get a row each, if those CLIs are signed in on this
+machine (they share one row when the terminal is too short for both).
 
 `/token-monitor-hud` opens a pane with the detail for every window: the burn rate over
 the last 30 minutes and since the window opened (%/h), how far ahead of or behind a

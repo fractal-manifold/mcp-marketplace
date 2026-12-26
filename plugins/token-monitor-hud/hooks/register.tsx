@@ -313,19 +313,20 @@ export const register: Register = (on, options) => {
         {snap.usd !== undefined && !narrow && <Text dimColor>{`$${snap.usd.toFixed(2)}`}</Text>}
       </Box>
     )
-    if (others.length === 0 || (e.props.maxRows ?? 3) < 2) return claudeRow
+    const maxRows = e.props.maxRows ?? 3
+    if (others.length === 0 || maxRows < 2) return claudeRow
 
+    const otherRows = others.map(r => (
+      <Box key={r.provider} flexDirection="row" columnGap={1}>
+        <Text dimColor>{TAG[r.provider]}</Text>
+        {r.windows.map(w => part(w, narrow ? 0 : 6))}
+      </Box>
+    ))
     return (
       <Box flexDirection="column">
         {claudeRow}
-        <Box key="others" flexDirection="row" columnGap={2}>
-          {others.map(r => (
-            <Box key={r.provider} flexDirection="row" columnGap={1}>
-              <Text dimColor>{TAG[r.provider]}</Text>
-              {r.windows.map(w => part(w, narrow ? 0 : 6))}
-            </Box>
-          ))}
-        </Box>
+        {/* a row each; on a terminal too short for that, one shared row rather than a band that scrolls */}
+        {maxRows > others.length ? otherRows : <Box key="others" flexDirection="row" columnGap={2}>{otherRows}</Box>}
       </Box>
     )
   })

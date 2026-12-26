@@ -457,6 +457,31 @@ test('signed in to agy: both groups in the report and the band', async ($, on) =
   await band.unmount()
 })
 
+test('Codex and agy get a row each in the band, and share one when only two rows fit', async ($, on) => {
+  const exp = Math.floor(T0 / 1000) + 3600
+  engine(
+    on,
+    {
+      files: { [CODEX_AUTH]: JSON.stringify({ tokens: { access_token: jwt(exp), account_id: 'acct-1' } }) },
+      keyring: JSON.stringify(INNER),
+      http: url => (url.includes('wham/usage') ? { status: 200, body: WHAM } : agyHttp(200)(url)),
+    },
+    { now: T0 },
+  )
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await textReport($)
+
+  // the boxes that hold both providers: the band's column alone, or also a shared row
+  const holdingBoth = async (maxRows: number) => {
+    const band = await $.ui.mount({ ...BAND, props: { ...BAND.props, maxRows }, surface: 'terminal' })
+    const boxes = await band.findAll({ type: 'Box' })
+    await band.unmount()
+    return boxes.filter(b => b.text.includes('codex') && b.text.includes('agy')).length
+  }
+  expect(await holdingBoth(3)).toBe(1)
+  expect(await holdingBoth(2)).toBe(2)
+})
+
 test('when the agy quota call fails, it says so instead of showing 0%', async ($, on) => {
   engine(on, { keyring: JSON.stringify(INNER), http: agyHttp(500) }, { now: T0 })
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
