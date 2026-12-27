@@ -125,3 +125,22 @@ test("codex legacy two-window shape still maps to Session + Weekly", async () =>
     ]);
   });
 });
+
+test("codex reset fields: fractional, negative and oversized values are coerced", async () => {
+  const future = Date.now() / 1000 + 1000.5;
+  for (const [fields, min, max] of [
+    [{ reset_after_seconds: 1234.5 }, 1234, 1234],
+    [{ reset_after_seconds: -3 }, 0, 0],
+    [{ reset_after_seconds: 5e9 }, 4294967295, 4294967295],
+    [{ reset_at: future }, 995, 1001],
+    [{ reset_at: 12.5 }, 0, 0],
+  ]) {
+    const body = { rate_limit: { primary_window: { used_percent: 7, limit_window_seconds: 604800, ...fields } } };
+    await withMockFetch(body, async () => {
+      const s = await fetcher().fetch();
+      const eta = s.weekly_reset_eta_seconds;
+      assert.equal(s.weekly_pct, 7);
+      assert.ok(Number.isInteger(eta) && eta >= min && eta <= max, `${JSON.stringify(fields)} -> ${eta}`);
+    });
+  }
+});

@@ -57,17 +57,27 @@ cache_root="${XDG_CACHE_HOME:-$HOME/.cache}/tokenmonitor"
 # when invoked through a symlink.
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 
+# conf_value <key>: the value of the last `key=word` line of launcher.conf, with
+# optional `export`, quotes, spaces, `;` and trailing comment. Read as data, never sourced: this
+# runs on every session start, and a config file must not be a place to run code.
+conf_value() {
+    _cv=$(sed -n "s/^[[:space:]]*\(export[[:space:]]\{1,\}\)\{0,1\}$1[[:space:]]*=[[:space:]]*[\"']\{0,1\}\([A-Za-z]*\)[\"']\{0,1\}[[:space:]]*;\{0,1\}[[:space:]]*\(#.*\)\{0,1\}\$/\2/p" \
+        "$conf_file" 2>/dev/null)
+    printf '%s' "${_cv##*
+}"
+}
+
 runtime="auto"
+go_prefer=""
 if [ -r "$conf_file" ]; then
-    # Source as shell so values like runtime=go don't need quotes. The
-    # file is user-owned and never world-writable in practice, but if
-    # the user has weird values we ignore them.
-    # shellcheck disable=SC1090
-    . "$conf_file" 2>/dev/null || true
+    runtime=$(conf_value runtime)
+    go_prefer=$(conf_value go_prefer)
 fi
 case "$runtime" in
     auto|go|python|js) : ;;
-    *) runtime=auto ;;
+    *) grep -q '^[^#]*runtime[[:space:]]*=' "$conf_file" 2>/dev/null &&
+           printf 'tokenmonitor-mcp launcher: runtime in %s is not auto, go, python or js; using auto\n' "$conf_file" >&2
+       runtime=auto ;;
 esac
 
 log() { printf 'tokenmonitor-mcp launcher: %s\n' "$*" >&2; }
@@ -113,10 +123,13 @@ release_lock() {
     return 0
 }
 
-# One global trap: on any exit release whatever lock we currently hold.
-# (The success paths exec the runtime and release explicitly first, so
-# this only fires when a setup dies before releasing.)
-trap 'release_lock "$TMON_HELD_LOCK"' EXIT INT TERM
+# On any exit release whatever lock we currently hold. (The success paths exec
+# the runtime and release explicitly first, so this only fires when a setup dies
+# before releasing.) The signals only exit, which runs the EXIT trap: a handler
+# that returned would let the setup carry on without its lock.
+trap 'release_lock "$TMON_HELD_LOCK"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 acquire_lock() {
     _lock="$1"

@@ -593,6 +593,11 @@ class Registry:
     def load(self, device_id: str) -> Device:
         if not valid_device_id(device_id):
             raise RegistryError(f"registry: invalid device_id {device_id!r}")
+        # This runs before authentication (it is how the PSK is found), so an
+        # unknown id is turned away before the lock file is created: otherwise
+        # anyone on the LAN could fill the store with one file per invented id.
+        if not self._path(device_id).exists():
+            raise NotFound(f"registry: device {device_id} not found")
         with self._with_lock(device_id):
             return self._load_locked(device_id)
 
@@ -608,11 +613,20 @@ class Registry:
         if not valid_device_id(dev.device_id):
             raise RegistryError(f"registry: invalid device_id {dev.device_id!r}")
         path = self._path(dev.device_id)
+        # Read back what is about to replace the record: one that no longer
+        # loads takes the device's PSK with it. The encode rejects surrogates,
+        # which is how an undecodable header byte arrives.
+        try:
+            text = dev.to_toml()
+            data = text.encode("utf-8")
+            _device_from_toml(text)
+        except Exception as e:
+            raise RegistryError(f"registry: refusing to save an unreadable {path}: {e}") from e
         tmp = path.with_suffix(path.suffix + ".tmp")
         # 0o600: device PSKs live here in plaintext. See compat/SECURITY.md.
         fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
-            os.write(fd, dev.to_toml().encode("utf-8"))
+            os.write(fd, data)
             os.fsync(fd)
         finally:
             os.close(fd)
@@ -760,9 +774,22 @@ class Registry:
             # the same number (active.version+1) for different content — and
             # the firmware's candidate probe compares only the number, as does
             # the AES-GCM AAD. Versions only move forward (Go SetPending).
-            if dev.pending is None and _payload_equivalent(merged, dev.active.payload):
+            # Asking for the recorded network is a real change when the device
+            # says it last used another (its list is most-recent first).
+            known = dev.active.wifi_known or []
+            moved_off = bool(update.wifi_ssid and known and known[0]["ssid"] != update.wifi_ssid)
+            if (dev.pending is None and not moved_off
+                    and _payload_equivalent(merged, dev.active.payload)):
                 pass  # nothing queued, nothing to change: no version handed out
             else:
+                # The active record's WiFi network is not carried into a new
+                # pending: the device was already sent there, and may have been
+                # moved since from its own screen. One still waiting in an
+                # unapplied pending is kept. After the comparison above, never
+                # before: without its SSID an unchanged payload would stage a
+                # version that changes nothing.
+                if dev.pending is None and not update.wifi_ssid:
+                    merged.wifi_ssid = merged.wifi_pass = ""
                 dev.pending = Pending(payload=merged, created_at=_iso_now())
             self._save_locked(dev)
             return dev
@@ -840,6 +867,10 @@ class Registry:
             # stays: it is not a secret, and it is genuinely useful to see
             # which network a device is meant to be on.
             promoted_payload.wifi_pass = ""
+            # A pending that did not move the device says nothing about its
+            # network, so the last one it was sent to stands.
+            if not promoted_payload.wifi_ssid:
+                promoted_payload.wifi_ssid = dev.active.payload.wifi_ssid
             dev.active = Active(
                 payload=promoted_payload,
                 last_seen=_iso_now(),

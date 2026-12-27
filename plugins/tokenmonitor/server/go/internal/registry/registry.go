@@ -17,6 +17,7 @@
 package registry
 
 import (
+	"bytes"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -449,10 +450,11 @@ func (r *Registry) path(deviceID string) string {
 // configuration errors using this sentinel.
 var ErrNotFound = errors.New("registry: device not found")
 
-// withLock opens the device file (creating it if `create`) and holds an
-// exclusive flock for the duration of fn. The lock is on a sibling
-// `.lock` file rather than the data file itself so we can rename(2) the
-// data file atomically without invalidating the lock.
+// withLock holds an exclusive flock for the duration of fn. The lock is on a
+// sibling `.lock` file rather than the data file itself so we can rename(2)
+// the data file atomically without invalidating the lock. It creates the lock
+// file when missing, so a path an unauthenticated request can reach must rule
+// out an unknown device first — see Load.
 func (r *Registry) withLock(deviceID string, fn func(dataPath string) error) error {
 	lockPath := r.path(deviceID) + ".lock"
 	// 0o600: the lock file is empty but sits beside the PSK-bearing TOMLs;
@@ -512,6 +514,16 @@ func (r *Registry) saveLocked(dev *Device, dataPath string) error {
 		return fmt.Errorf("registry: invalid device_id %q", dev.DeviceID)
 	}
 	dev.SchemaVersion = SchemaVersion
+	var buf bytes.Buffer
+	if err := toml.NewEncoder(&buf).Encode(dev); err != nil {
+		return fmt.Errorf("registry: encode %s: %w", dataPath, err)
+	}
+	// Read back what is about to replace the record. The encoder accepts
+	// strings the parser rejects (invalid UTF-8), and a record that no longer
+	// loads takes the device's PSK with it.
+	if err := toml.Unmarshal(buf.Bytes(), new(Device)); err != nil {
+		return fmt.Errorf("registry: refusing to save an unreadable %s: %w", dataPath, err)
+	}
 	tmp := dataPath + ".tmp"
 	// 0o600: the file holds the plaintext PSK. py/js write 0600.
 	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
@@ -525,11 +537,10 @@ func (r *Registry) saveLocked(dev *Device, dataPath string) error {
 		os.Remove(tmp)
 		return fmt.Errorf("registry: chmod %s: %w", tmp, err)
 	}
-	enc := toml.NewEncoder(f)
-	if err := enc.Encode(dev); err != nil {
+	if _, err := f.Write(buf.Bytes()); err != nil {
 		f.Close()
 		os.Remove(tmp)
-		return fmt.Errorf("registry: encode %s: %w", tmp, err)
+		return fmt.Errorf("registry: write %s: %w", tmp, err)
 	}
 	if err := f.Sync(); err != nil {
 		f.Close()
@@ -553,10 +564,16 @@ func (r *Registry) saveLocked(dev *Device, dataPath string) error {
 	return nil
 }
 
-// Load returns the device record. Returns ErrNotFound for unknown IDs.
+// Load returns the device record. Returns ErrNotFound for unknown IDs, and for
+// those it does not touch the lock: Load runs before authentication (it is how
+// the PSK is found), so taking it would let anyone on the LAN fill the store
+// with one lock file per invented device id.
 func (r *Registry) Load(deviceID string) (*Device, error) {
 	if !ValidDeviceID(deviceID) {
 		return nil, fmt.Errorf("registry: invalid device_id %q", deviceID)
+	}
+	if _, err := os.Stat(r.path(deviceID)); errors.Is(err, os.ErrNotExist) {
+		return nil, ErrNotFound
 	}
 	var out *Device
 	err := r.withLock(deviceID, func(p string) error {
@@ -627,6 +644,9 @@ func (r *Registry) Register(deviceID string, active ConfigPayload, channel ...st
 //     change), write no pending. But a queued pending is never withdrawn:
 //     undoing it leaves a pending that equals active, under a new version,
 //     to be delivered and promoted like any other.
+//   - The WiFi network of the active record is not carried into a new pending:
+//     the device was already sent there, and may have been moved since from its
+//     own screen. A network still waiting in an unapplied pending is kept.
 //
 // The invariant behind that last point: a pending version number, once it may
 // have been handed to a device, is never used again for different content.
@@ -674,9 +694,15 @@ func (r *Registry) SetPending(deviceID string, update ConfigPayload) (*Device, e
 		}
 		merged.Version = nextVersion
 
-		if dev.Pending == nil && payloadEquivalent(merged, dev.Active.ConfigPayload) {
+		if dev.Pending == nil && payloadEquivalent(merged, dev.Active.ConfigPayload) && !movedOff(dev, update.WiFiSSID) {
 			// Nothing queued, nothing to change: no version was handed out.
 		} else {
+			// After the comparison above, never before: without its SSID an
+			// unchanged payload would differ from active and stage a version
+			// that changes nothing.
+			if dev.Pending == nil && update.WiFiSSID == "" {
+				merged.WiFiSSID, merged.WiFiPass = "", ""
+			}
 			dev.Pending = &Pending{
 				ConfigPayload: merged,
 				CreatedAt:     time.Now().UTC(),
@@ -689,6 +715,14 @@ func (r *Registry) SetPending(deviceID string, update ConfigPayload) (*Device, e
 		return nil
 	})
 	return out, err
+}
+
+// movedOff reports whether ssid was asked for and the device says it last used
+// another network. It lists the networks it remembers most-recent first, so
+// asking for the recorded one is then a real change, not a repeat.
+func movedOff(dev *Device, ssid string) bool {
+	known := dev.Active.WiFiKnown
+	return ssid != "" && known != nil && len(*known) > 0 && (*known)[0].SSID != ssid
 }
 
 // DropPendingBrokerURL removes an operator-staged broker_url from the pending
@@ -1045,6 +1079,11 @@ func (r *Registry) MaybePromote(deviceID string, observedVersion uint32, usedPen
 		// secret, and it is genuinely useful to see which network a device is
 		// meant to be on. See the note on ConfigPayload.WiFiPass.
 		promotedPayload.WiFiPass = ""
+		// A pending that did not move the device says nothing about its
+		// network, so the last one it was sent to stands.
+		if promotedPayload.WiFiSSID == "" {
+			promotedPayload.WiFiSSID = dev.Active.WiFiSSID
+		}
 		dev.Active = Active{
 			ConfigPayload: promotedPayload,
 			LastSeen:      time.Now().UTC(),

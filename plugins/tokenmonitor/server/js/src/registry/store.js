@@ -3,6 +3,7 @@
 
 import { open, openSync, closeSync, mkdirSync, readdirSync, readFileSync, writeFileSync, fsyncSync, renameSync, existsSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { randomBytes } from "node:crypto";
 
 import TOML from "@iarna/toml";
 
@@ -129,8 +130,12 @@ export class Registry {
     }
   }
 
+  // load runs before authentication (it is how the PSK is found), so an unknown
+  // id is turned away before _withLock creates its lock file: otherwise anyone
+  // on the LAN could fill the store with one file per invented device id.
   load(id) {
     if (!validDeviceID(id)) throw new RegistryError(`registry: invalid device_id ${JSON.stringify(id)}`);
+    if (!existsSync(this._path(id))) throw new NotFound(`registry: device ${id} not found`);
     return this._withLock(id, () => this._loadLocked(id));
   }
 
@@ -152,8 +157,14 @@ export class Registry {
   _saveLocked(dev) {
     if (!validDeviceID(dev.deviceID)) throw new RegistryError(`registry: invalid device_id ${JSON.stringify(dev.deviceID)}`);
     const path = this._path(dev.deviceID);
+    const text = deviceToTOML(dev);
+    // Read back what is about to replace the record: one that no longer loads
+    // takes the device's PSK with it.
+    try { deviceFromTOML(text); } catch (e) {
+      throw new RegistryError(`registry: refusing to save an unreadable ${path}: ${e.message}`);
+    }
     const tmp = path + ".tmp";
-    writeFileSync(tmp, deviceToTOML(dev), { mode: 0o600 });
+    writeFileSync(tmp, text, { mode: 0o600 });
     const fd = openSync(tmp, "r");
     try { fsyncSync(fd); } finally { closeSync(fd); }
     renameSync(tmp, path);
@@ -292,9 +303,22 @@ export class Registry {
       // (active.version+1) for different content — and the firmware's
       // candidate probe compares only the number, as does the AES-GCM AAD.
       // Versions only move forward (Go SetPending).
-      if (!dev.pending && payloadEquivalent(merged, dev.active.payload)) {
+      // Asking for the recorded network is a real change when the device says
+      // it last used another (its list is most-recent first).
+      const known = dev.active.wifiKnown ?? [];
+      const movedOff = !!update.wifi_ssid && known.length > 0 && known[0].ssid !== update.wifi_ssid;
+      if (!dev.pending && !movedOff && payloadEquivalent(merged, dev.active.payload)) {
         // nothing queued, nothing to change: no version was handed out
       } else {
+        // The active record's WiFi network is not carried into a new pending:
+        // the device was already sent there, and may have been moved since from
+        // its own screen. One still waiting in an unapplied pending is kept.
+        // After the comparison above, never before: without its SSID an
+        // unchanged payload would stage a version that changes nothing.
+        if (!dev.pending && !update.wifi_ssid) {
+          merged.wifi_ssid = "";
+          merged.wifi_pass = "";
+        }
         dev.pending = { payload: merged, createdAt: new Date() };
       }
       this._saveLocked(dev);
@@ -349,6 +373,9 @@ export class Registry {
       // fleet was ever handed. The SSID stays: it is not a secret, and it is
       // genuinely useful to see which network a device is meant to be on.
       promotedPayload.wifi_pass = "";
+      // A pending that did not move the device says nothing about its network,
+      // so the last one it was sent to stands.
+      if (!promotedPayload.wifi_ssid) promotedPayload.wifi_ssid = dev.active.payload.wifi_ssid || "";
       dev.active = {
         payload: promotedPayload,
         lastSeen: new Date(),
@@ -751,7 +778,33 @@ function deviceToTOML(dev) {
     p.created_at = dev.pending.createdAt;
     doc.pending = p;
   }
-  return TOML.stringify(doc);
+  return stringifyTOML(doc);
+}
+
+// TOML.stringify escapes only the first control character of a string (its
+// regex lacks the g flag), and none at all in one it renders as a '…' literal:
+// a second one goes out raw and the file no longer parses. Strings that hold a
+// control character are therefore stringified as a token and written here.
+function stringifyTOML(doc) {
+  const tag = `ctl-${randomBytes(8).toString("hex")}-`;
+  const held = [];
+  const hold = (v) => {
+    // eslint-disable-next-line no-control-regex
+    if (typeof v === "string" && /[\u0000-\u001f\u007f]/.test(v)) return `${tag}${held.push(v) - 1}-`;
+    if (Array.isArray(v)) return v.map(hold);
+    if (v && typeof v === "object" && typeof v.toISOString !== "function") {
+      return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, hold(x)]));
+    }
+    return v;
+  };
+  const text = TOML.stringify(hold(doc));
+  return text.replace(new RegExp(`"${tag}(\\d+)-"`, "g"), (_, i) => basicString(held[Number(i)]));
+}
+
+function basicString(s) {
+  // eslint-disable-next-line no-control-regex
+  return `"${s.replace(/["\\\u0000-\u001f\u007f]/g, (c) =>
+    c === '"' || c === "\\" ? `\\${c}` : `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`)}"`;
 }
 
 function deviceFromTOML(text) {

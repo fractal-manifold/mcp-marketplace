@@ -151,6 +151,46 @@ type Cache struct {
 	// channel wakes ALL waiters (a buffered send only reaches one), so the
 	// waiters read the shared result from here instead of off the channel.
 	results map[string]result
+	// Logf reports a provider starting to fail upstream and recovering. The
+	// device only says "Usage data unavailable"; this is where the reason is.
+	// Set before the first Get; nil = silent.
+	Logf    func(format string, args ...any)
+	failing map[string]string // provider -> kind of error already logged
+}
+
+// errKind names the class of err. The text will not do to tell a new problem
+// from the same one: a transport error carries a different port every time.
+func errKind(err error) string {
+	for _, k := range []error{ErrCredsMissing, ErrTokenExpired, ErrUnauthorized, ErrRateLimited,
+		ErrTransport, ErrUpstream, ErrParseUpstream} {
+		if errors.Is(err, k) {
+			return k.Error()
+		}
+	}
+	return "other"
+}
+
+// logOutcome logs err once per provider until its kind changes or it clears.
+// Caller holds mu.
+func (c *Cache) logOutcome(provider string, err error) {
+	kind := ""
+	if err != nil {
+		kind = errKind(err)
+	}
+	if kind == c.failing[provider] {
+		return
+	}
+	c.failing[provider] = kind
+	if c.Logf == nil {
+		return
+	}
+	if err == nil {
+		c.Logf("usage: %s: upstream ok again", provider)
+	} else if until, ok := c.cooldowns[provider]; ok && until.After(c.now()) {
+		c.Logf("usage: %s: %s, not asking again for %s", provider, err, until.Sub(c.now()).Round(time.Second))
+	} else {
+		c.Logf("usage: %s: %s", provider, err)
+	}
 }
 
 type entry struct {
@@ -176,6 +216,7 @@ func NewCache(ttl time.Duration, fetchers map[string]Fetcher) *Cache {
 		cooldowns: make(map[string]time.Time),
 		inFlights: make(map[string]chan result),
 		results:   make(map[string]result),
+		failing:   make(map[string]string),
 	}
 }
 
@@ -279,6 +320,7 @@ func (c *Cache) Get(ctx context.Context, provider string) (Snapshot, error) {
 			c.cooldowns[provider] = now.Add(d)
 		}
 	}
+	c.logOutcome(provider, err)
 	c.results[provider] = res
 	c.mu.Unlock()
 	close(ch) // wake every waiter; they read c.results under the lock

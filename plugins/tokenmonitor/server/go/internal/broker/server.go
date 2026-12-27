@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -464,9 +465,7 @@ func handleFirmware(cfg *config.Config, cache *auth.NonceCache, logger *log.Logg
 	// severed the .bin at ~60% (the device saw ENOTCONN and the OTA
 	// attempt failed). Extend the write deadline for this download only;
 	// the tight server-wide timeout still guards the small JSON endpoints.
-	if err := http.NewResponseController(w).SetWriteDeadline(time.Now().Add(5 * time.Minute)); err != nil {
-		logger.Printf("firmware: extend write deadline unsupported: %v", err)
-	}
+	extendWriteDeadline(w, logger, 5*time.Minute)
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Cache-Control", "no-store")
 	http.ServeContent(w, r, name, fi.ModTime(), f)
@@ -717,6 +716,7 @@ func handleUsage(cfg *config.Config, nonceCache *auth.NonceCache, logger *log.Lo
 		return
 	}
 
+	extendWriteDeadline(w, logger, 20*time.Second) // the fetch below may take 15 s
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 
@@ -767,6 +767,8 @@ func handleSpend(cfg *config.Config, nonceCache *auth.NonceCache, logger *log.Lo
 		writeError(w, http.StatusNotImplemented, "spend disabled")
 		return
 	}
+	// A cold scan of a large transcript folder is not bounded by ctx.
+	extendWriteDeadline(w, logger, 2*time.Minute)
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 	snap, err := spendCache.Get(ctx, provider)
@@ -788,6 +790,15 @@ func handleSpend(cfg *config.Config, nonceCache *auth.NonceCache, logger *log.Lo
 		return
 	}
 	writeJSON(w, http.StatusOK, snap)
+}
+
+// extendWriteDeadline lets one authenticated response outlive the server-wide
+// 10 s WriteTimeout. That timeout counts from the end of the request headers,
+// so a handler that works for longer would have its finished answer discarded.
+func extendWriteDeadline(w http.ResponseWriter, logger *log.Logger, d time.Duration) {
+	if err := http.NewResponseController(w).SetWriteDeadline(time.Now().Add(d)); err != nil {
+		logger.Printf("extend write deadline unsupported: %v", err)
+	}
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -1143,8 +1154,9 @@ func handleDeviceSync(cfg *config.Config, cache *auth.NonceCache, logger *log.Lo
 	// CLAUDE.md "Things NOT to assume" — the X-Tmon-Sku is metadata of
 	// routing, not a security control). The Ed25519 manifest on a
 	// pending firmware is what actually enforces SKU at install time.
-	if serial := r.Header.Get("X-Tmon-Serial"); serial != "" {
-		sku := r.Header.Get("X-Tmon-Sku")
+	serial := reportedHeader(r, "X-Tmon-Serial", reportedIDRe, deviceID, logger)
+	sku := reportedHeader(r, "X-Tmon-Sku", reportedIDRe, deviceID, logger)
+	if serial != "" {
 		if serr := reg.SetSerial(deviceID, serial, sku); serr != nil {
 			logger.Printf("registry set-serial %s: %v", deviceID, serr)
 		}
@@ -1169,7 +1181,7 @@ func handleDeviceSync(cfg *config.Config, cache *auth.NonceCache, logger *log.Lo
 	// release it had just reverted from. The write happens only when the
 	// header changed (SetActiveFirmwareVersion is a no-op otherwise), so
 	// the 60s poll doesn't churn the TOML, and it survives broker restarts.
-	fwReported := r.Header.Get("X-Tmon-Fw-Version")
+	fwReported := reportedHeader(r, "X-Tmon-Fw-Version", reportedVersionRe, deviceID, logger)
 	if fwReported != "" {
 		if ferr := reg.SetActiveFirmwareVersion(deviceID, fwReported, logger); ferr != nil {
 			logger.Printf("registry set-fw-version %s: %v", deviceID, ferr)
@@ -1651,6 +1663,27 @@ func handleDeviceSettings(cfg *config.Config, cache *auth.NonceCache, logger *lo
 	}
 
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// The charset of what a device reports about itself. Deliberately not the full
+// serial or semver grammar: a dev unit reports "DEV-<device_id>", and a build
+// this broker cannot order is still worth showing.
+var (
+	reportedIDRe      = regexp.MustCompile(`^[A-Za-z0-9-]{1,32}$`)
+	reportedVersionRe = regexp.MustCompile(`^[0-9A-Za-z.+-]{1,31}$`)
+)
+
+// reportedHeader returns a self-description header that is about to be stored
+// in the device's record, or "" when it is absent or malformed. These headers
+// are outside the HMAC, so anyone on the path can set them on a validly signed
+// request; a malformed one is ignored, which keeps the value already on record.
+func reportedHeader(r *http.Request, name string, re *regexp.Regexp, deviceID string, logger *log.Logger) string {
+	v := r.Header.Get(name)
+	if v == "" || re.MatchString(v) {
+		return v
+	}
+	logger.Printf("device %s: ignoring malformed %s %.64q", deviceID, name, v)
+	return ""
 }
 
 func parseUint32Header(s string) (uint32, error) {

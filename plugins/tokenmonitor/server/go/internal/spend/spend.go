@@ -102,16 +102,30 @@ func (b *Bundle) add(r record) {
 func (b Bundle) total() uint64 { return b.Input + b.Output + b.CacheRead + b.CacheCreation }
 
 type record struct {
+	// key identifies the API response this usage belongs to; "" when the log
+	// line does not say, and such records are never merged.
+	key                                string
 	model                              string
 	ts                                 time.Time
 	input, output, cacheRead, cacheCreation uint64
 }
+
+func (r record) total() uint64 { return r.input + r.output + r.cacheRead + r.cacheCreation }
 
 // -----------------------------------------------------------------------
 // Time windows (local)
 // -----------------------------------------------------------------------
 
 type windows struct{ today, week, month time.Time }
+
+// oldest is the start of the longest window reported. The ISO week can begin
+// in the previous month, so it is not always the month.
+func (w windows) oldest() time.Time {
+	if w.week.Before(w.month) {
+		return w.week
+	}
+	return w.month
+}
 
 func windowStarts(now time.Time) windows {
 	y, m, d := now.Date()
@@ -145,15 +159,29 @@ func addTo(m map[string]*Bundle, r record) {
 	b.add(r)
 }
 func (a *acc) add(r record) {
-	if r.model == "" || r.ts.IsZero() || r.ts.Before(a.w.month) {
+	if r.model == "" || r.ts.IsZero() || r.ts.Before(a.w.oldest()) {
 		return
 	}
-	addTo(a.month, r)
+	if !r.ts.Before(a.w.month) {
+		addTo(a.month, r)
+	}
 	if !r.ts.Before(a.w.week) {
 		addTo(a.week, r)
 	}
 	if !r.ts.Before(a.w.today) {
 		addTo(a.today, r)
+	}
+}
+
+// responseSet de-duplicates records ACROSS files: a resumed or forked session
+// starts with a copy of the lines it continues from. It lives here and not in
+// the parser because the parsed records are cached per file.
+type responseSet map[string]record
+
+func (s responseSet) add(r record) {
+	old, seen := s[r.key]
+	if !seen || r.total() > old.total() || (r.total() == old.total() && r.ts.Before(old.ts)) {
+		s[r.key] = r
 	}
 }
 
@@ -291,14 +319,21 @@ type claudeUsage struct {
 }
 type claudeLine struct {
 	Timestamp string `json:"timestamp"`
+	RequestID string `json:"requestId"`
 	Message   *struct {
+		ID    string       `json:"id"`
 		Model string       `json:"model"`
 		Usage *claudeUsage `json:"usage"`
 	} `json:"message"`
 }
 
+// claudeRecords returns one record per API response. Claude Code writes a line
+// per content block, each repeating the usage of the whole response, so lines
+// that share message.id + requestId are one response and the last one wins.
+// See compat/SPEND_WIRE.md, "Counting Claude responses".
 func claudeRecords(path string) []record {
 	var out []record
+	at := map[string]int{}
 	scanLines(path, func(line []byte) {
 		if len(line) == 0 {
 			return
@@ -316,11 +351,20 @@ func claudeRecords(path string) []record {
 			return
 		}
 		u := o.Message.Usage
-		out = append(out, record{
+		rec := record{
 			model: model, ts: ts,
 			input: u.InputTokens, output: u.OutputTokens,
 			cacheRead: u.CacheReadInputTokens, cacheCreation: u.CacheCreationInputTokens,
-		})
+		}
+		if o.Message.ID != "" {
+			rec.key = o.Message.ID + "\x00" + o.RequestID
+			if i, seen := at[rec.key]; seen {
+				out[i] = rec
+				return
+			}
+			at[rec.key] = len(out)
+		}
+		out = append(out, rec)
 	})
 	return out
 }
@@ -575,17 +619,25 @@ type providerSpend struct {
 
 func (p *providerSpend) Fetch(ctx context.Context, now time.Time) (Snapshot, error) {
 	w := windowStarts(now)
-	cutoff := w.month.AddDate(0, 0, -1).UnixMilli() // 1-day slack
+	cutoff := w.oldest().AddDate(0, 0, -1).UnixMilli() // 1-day slack
 	files := listFiles(p.root, p.match)
 
 	a := newAcc(w)
+	responses := responseSet{}
 	for _, f := range files {
 		if f.mtime < cutoff {
 			continue
 		}
 		for _, r := range p.fileCache.get(f, p.parse) {
-			a.add(r)
+			if r.key == "" {
+				a.add(r)
+			} else {
+				responses.add(r)
+			}
 		}
+	}
+	for _, r := range responses {
+		a.add(r)
 	}
 
 	table := p.pricing.Table(ctx, now)

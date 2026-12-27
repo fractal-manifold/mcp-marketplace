@@ -110,6 +110,12 @@ class Record:
     output: int = 0
     cache_read: int = 0
     cache_creation: int = 0
+    # Identifies the API response this usage belongs to; "" when the log line
+    # does not say, and such records are never merged.
+    key: str = ""
+
+    def total(self) -> int:
+        return self.input + self.output + self.cache_read + self.cache_creation
 
 
 # ---------------------------------------------------------------------------
@@ -122,6 +128,12 @@ class _Windows:
     today: float
     week: float
     month: float
+
+    @property
+    def oldest(self) -> float:
+        """Start of the longest window reported. The ISO week can begin in the
+        previous month, so it is not always the month."""
+        return min(self.week, self.month)
 
 
 def window_starts(now: float) -> _Windows:
@@ -185,13 +197,23 @@ class _Acc:
         b.add(r)
 
     def add(self, r: Record) -> None:
-        if not r.model or not r.ts or r.ts < self.w.month:
+        if not r.model or not r.ts or r.ts < self.w.oldest:
             return
-        self._add_to(self.month, r)
+        if r.ts >= self.w.month:
+            self._add_to(self.month, r)
         if r.ts >= self.w.week:
             self._add_to(self.week, r)
         if r.ts >= self.w.today:
             self._add_to(self.today, r)
+
+
+def _add_response(responses: dict[str, Record], r: Record) -> None:
+    """De-duplicate one keyed record ACROSS files: a resumed or forked session
+    starts with a copy of the lines it continues from. It is not done in the
+    parser because the parsed records are cached per file."""
+    old = responses.get(r.key)
+    if old is None or r.total() > old.total() or (r.total() == old.total() and r.ts < old.ts):
+        responses[r.key] = r
 
 
 # ---------------------------------------------------------------------------
@@ -253,7 +275,12 @@ def _parse_iso(ts: str) -> float:
 
 
 def claude_records(path: str) -> list[Record]:
+    """One record per API response. Claude Code writes a line per content block,
+    each repeating the usage of the whole response, so lines that share
+    message.id + requestId are one response and the last one wins. See
+    compat/SPEND_WIRE.md, "Counting Claude responses"."""
     out: list[Record] = []
+    at: dict[str, int] = {}
     for line in _iter_lines(path):
         line = line.strip()
         if not line:
@@ -261,6 +288,8 @@ def claude_records(path: str) -> list[Record]:
         try:
             o = json.loads(line)
         except ValueError:
+            continue
+        if not isinstance(o, dict):
             continue
         msg = o.get("message")
         if not isinstance(msg, dict):
@@ -274,16 +303,22 @@ def claude_records(path: str) -> list[Record]:
         ts = _parse_iso(o.get("timestamp", ""))
         if not ts:
             continue
-        out.append(
-            Record(
-                model=model,
-                ts=ts,
-                input=int(u.get("input_tokens") or 0),
-                output=int(u.get("output_tokens") or 0),
-                cache_read=int(u.get("cache_read_input_tokens") or 0),
-                cache_creation=int(u.get("cache_creation_input_tokens") or 0),
-            )
+        rec = Record(
+            model=model,
+            ts=ts,
+            input=int(u.get("input_tokens") or 0),
+            output=int(u.get("output_tokens") or 0),
+            cache_read=int(u.get("cache_read_input_tokens") or 0),
+            cache_creation=int(u.get("cache_creation_input_tokens") or 0),
         )
+        if msg.get("id"):
+            rec.key = f"{msg['id']}\0{o.get('requestId') or ''}"
+            i = at.get(rec.key)
+            if i is not None:
+                out[i] = rec
+                continue
+            at[rec.key] = len(out)
+        out.append(rec)
     return out
 
 
@@ -374,7 +409,7 @@ def gemini_records(path: str) -> list[Record]:
             o = json.loads(line)
         except ValueError:
             continue
-        if o.get("type") != "gemini":
+        if not isinstance(o, dict) or o.get("type") != "gemini":
             continue
         t = o.get("tokens")
         if not isinstance(t, dict):
@@ -476,13 +511,19 @@ class ProviderSpend:
 
     def fetch(self, now: float) -> Snapshot:
         w = window_starts(now)
-        cutoff = w.month - 86400  # 1-day slack
+        cutoff = w.oldest - 86400  # 1-day slack
         acc = _Acc(w)
+        responses: dict[str, Record] = {}
         for path, mtime, size in _list_files(self.root, self.match):
             if mtime < cutoff:
                 continue
             for r in self._file_cache.get(path, mtime, size, self.parse):
-                acc.add(r)
+                if r.key:
+                    _add_response(responses, r)
+                else:
+                    acc.add(r)
+        for r in responses.values():
+            acc.add(r)
 
         table: PriceTable = self.pricing.table(now)
         snap = Snapshot()

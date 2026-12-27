@@ -184,5 +184,59 @@ if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q "using prebuilt go"; then
     ok "go_prefer=source falls back to the prebuilt when no toolchain is present"
 else bad "go_prefer=source fallback" "$out"; fi
 
+# --- Test 10: launcher.conf is data, not a script ---------------------------
+# It used to be sourced, so anything able to write that file (or a stray line in
+# it) ran with the client's environment on every session start.
+cfg3="$work/cfg3"; mkdir -p "$cfg3/tokenmonitor"
+cat > "$cfg3/tokenmonitor/launcher.conf" <<CONF
+# picked by hand
+: > "$work/conf-executed"
+PATH=/nonexistent
+runtime = "go"   # quotes, spaces and a trailing comment are all fine
+go_prefer='source'
+CONF
+out=$(env -i HOME="$work/home" PATH="$nogo" \
+        XDG_CONFIG_HOME="$cfg3" XDG_CACHE_HOME="$work/c10" \
+        TMON_PREBUILT_BASE_URL="file://$rel" \
+        sh "$plug/tokenmonitor-mcp" --probe 2>&1); rc=$?
+if [ -e "$work/conf-executed" ]; then bad "launcher.conf was executed" "$out"
+elif [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q "using prebuilt go"; then
+    ok "launcher.conf is parsed, never executed"
+else bad "launcher.conf parsing" "$out"; fi
+
+# --- Test 10b: sourced-style lines still count, and a bad one is reported ----
+printf 'export runtime=js;\n' > "$cfg3/tokenmonitor/launcher.conf"
+out=$(env -i HOME="$work/home" PATH="$nogo" \
+        XDG_CONFIG_HOME="$cfg3" XDG_CACHE_HOME="$work/c10b" \
+        TMON_PREBUILT_BASE_URL="file://$rel" \
+        sh "$plug/tokenmonitor-mcp" --probe 2>&1) || :
+printf 'runtime=golang\n' > "$cfg3/tokenmonitor/launcher.conf"
+bogus=$(env -i HOME="$work/home" PATH="$nogo" \
+        XDG_CONFIG_HOME="$cfg3" XDG_CACHE_HOME="$work/c10b" \
+        TMON_PREBUILT_BASE_URL="file://$rel" \
+        sh "$plug/tokenmonitor-mcp" --probe 2>&1) || :
+if printf '%s' "$out" | grep -q "using auto"; then bad "export runtime=js; was ignored" "$out"
+elif ! printf '%s' "$bogus" | grep -q "using auto"; then bad "bad runtime not reported" "$bogus"
+else ok "launcher.conf accepts export and ;, and reports an unknown runtime"; fi
+
+# --- Test 11: a signal ends the launcher and frees its lock -----------------
+# One trap for EXIT INT TERM released the lock and then carried on: the shell
+# resumed after the handler, now fetching without the lock it had just given up.
+slow="$work/slow"; mkdir -p "$slow"
+cp -R "$nogo/." "$slow/"
+rm -f "$slow/curl" "$slow/wget"
+printf '#!/bin/sh\n: > "%s/fetching"\nsleep 1\nexit 1\n' "$work" > "$slow/curl"
+cp "$slow/curl" "$slow/wget"; chmod +x "$slow/curl" "$slow/wget"
+env -i HOME="$work/home" PATH="$slow" XDG_CONFIG_HOME="$cfg" XDG_CACHE_HOME="$work/c11" \
+    TMON_PREBUILT_BASE_URL="file://$rel" sh "$plug/tokenmonitor-mcp" --probe >"$work/term.out" 2>&1 &
+lpid=$!
+i=0; while [ ! -e "$work/fetching" ] && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+locks_before=$(find "$work/c11" -type f -name pid | wc -l | tr -d ' ')
+kill -TERM "$lpid"; wait "$lpid"; rc=$?
+locks_after=$(find "$work/c11" -type f -name pid | wc -l | tr -d ' ')
+if [ "$rc" -eq 143 ] && [ "$locks_before" = 1 ] && [ "$locks_after" = 0 ]; then
+    ok "SIGTERM exits 143 and releases the setup lock"
+else bad "SIGTERM handling" "rc=$rc locks $locks_before -> $locks_after: $(cat "$work/term.out")"; fi
+
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

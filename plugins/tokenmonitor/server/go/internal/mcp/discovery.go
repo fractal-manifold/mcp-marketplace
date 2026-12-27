@@ -255,15 +255,15 @@ func handleProvision(d Deps) server.ToolHandlerFunc {
 			City:        strings.TrimSpace(req.GetString("city", "")),
 		}
 		if v := req.GetFloat("br_day", 0); v > 0 {
-			b := clamp8(uint8(v), 10, 100)
+			b := clamp8(v, 10, 100)
 			payload.BrDay = &b
 		}
 		if v := req.GetFloat("br_night", 0); v > 0 {
-			b := clamp8(uint8(v), 5, 100)
+			b := clamp8(v, 5, 100)
 			payload.BrNight = &b
 		}
 		if v := req.GetFloat("vol", -1); v >= 0 {
-			b := clamp8(uint8(v), 0, 100)
+			b := clamp8(v, 0, 100)
 			payload.Vol = &b
 		}
 		if v := strings.TrimSpace(req.GetString("theme_mode", "")); v != "" {

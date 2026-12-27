@@ -83,6 +83,19 @@ export class Cache {
     this.inflight = new Map();           // provider -> Promise<Snapshot>
     this.cooldowns = new Map();          // provider -> { until }  (429 back-off)
     this.now = () => Date.now();
+    this.logger = null;
+    this.failing = new Map();            // provider -> kind of error already logged
+  }
+
+  // Log an upstream error once per provider until its kind changes or it clears. The
+  // device only says "Usage data unavailable"; the reason is here.
+  _logOutcome(provider, err, waitSecs = 0) {
+    const kind = err ? err.constructor?.name || "Error" : ""; // the text can vary each time
+    if (kind === (this.failing.get(provider) || "")) return;
+    this.failing.set(provider, kind);
+    const msg = err ? String(err.message || kind) : "";
+    if (!err) this.logger?.info?.(`usage: ${provider}: upstream ok again`);
+    else this.logger?.warn?.(`usage: ${provider}: ${msg}${waitSecs ? `, not asking again for ${waitSecs}s` : ""}`);
   }
 
   providers() {
@@ -143,14 +156,17 @@ export class Cache {
       snap.stale_seconds = 0;
       this.entries.set(provider, { snap, fetched: now });
       this.cooldowns.delete(provider);
+      this._logOutcome(provider, null);
       return snap;
     } catch (e) {
+      let secs = 0;
       if (e instanceof RateLimited) {
         // Honor Retry-After (clamped to [60s, 1h]); default 60s when the
         // upstream gave no hint.
-        const secs = e.retryAfter > 0 ? Math.min(e.retryAfter, 3600) : 60;
+        secs = e.retryAfter > 0 ? Math.min(e.retryAfter, 3600) : 60;
         this.cooldowns.set(provider, { until: this.now() + secs * 1000 });
       }
+      this._logOutcome(provider, e, secs);
       throw e;
     } finally {
       this.inflight.delete(provider);
@@ -404,14 +420,16 @@ export class CodexFetcher {
   }
 }
 
+// Floor into the u32 wire range (Go and Python do the same).
+function u32(v) { return Math.min(Math.max(0, Math.floor(v)), 0xffffffff); }
+
 function codexEta(win) {
-  if (typeof win.reset_after_seconds === "number") return Math.max(0, Math.floor(win.reset_after_seconds));
+  if (typeof win.reset_after_seconds === "number") return u32(win.reset_after_seconds);
   if (typeof win.reset_at === "number") {
     // Truncate now to whole seconds BEFORE subtracting, matching go
     // (time.Now().Unix()) and py (int(time.time())); flooring the difference
     // instead would come out 1s low for a fractional now.
-    const eta = Math.floor(win.reset_at) - Math.floor(Date.now() / 1000);
-    return Math.max(0, eta);
+    return u32(Math.floor(win.reset_at) - Math.floor(Date.now() / 1000));
   }
   return 0;
 }
@@ -703,5 +721,7 @@ export function buildCache(cfg, { credsModule, logger } = {}) {
   }
   const ttl = cfg.usage?.cache_ttl_seconds || 30;
   logger?.info?.(`usage: providers=${Object.keys(fetchers).sort()} cache_ttl=${ttl}s`);
-  return new Cache(ttl, fetchers);
+  const cache = new Cache(ttl, fetchers);
+  cache.logger = logger;
+  return cache;
 }

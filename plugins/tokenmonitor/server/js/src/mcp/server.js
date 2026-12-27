@@ -347,7 +347,7 @@ async function healthTool(deps) {
 function selfPing(deps) {
   return new Promise((resolve) => {
     const ts = String(Math.floor(Date.now() / 1000));
-    const nonce = "1111111111111111deadbeefdeadbeef";
+    const nonce = freshHexNonce();
     const sig = auth.computeSignature(deps.cfg.psk(), "GET", "/credentials", ts, nonce, "", "");
     const req = httpRequest({
       host: selfHost(deps.cfg),

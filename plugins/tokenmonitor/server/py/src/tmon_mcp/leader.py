@@ -1,8 +1,9 @@
 """TCP-bind-based single-leader election.
 
 The kernel guarantees exactly one bind to the same (bind, port). The
-loser sleeps and retries. We disable SO_REUSEADDR explicitly so a
-follower can't take the port from a still-bound leader.
+loser sleeps and retries. SO_REUSEADDR does not weaken that on POSIX (a
+port with a listener is still refused); it only lets a restarted broker bind
+while connections of the previous one are in TIME_WAIT.
 """
 
 from __future__ import annotations
@@ -10,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import errno
 import logging
+import os
 import socket
 from typing import Awaitable, Callable
 
@@ -21,7 +23,9 @@ RETRY_INTERVAL = 5.0  # seconds
 
 def try_bind(host: str, port: int) -> socket.socket | None:
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    # Explicit: do NOT set SO_REUSEADDR. Same behaviour as Go's net.Listen.
+    # As Go's net.Listen does. Not on Windows, where it means port stealing.
+    if os.name == "posix":
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:
         sock.bind((host, port))
         sock.listen(128)

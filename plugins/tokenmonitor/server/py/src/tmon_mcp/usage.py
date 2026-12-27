@@ -161,6 +161,22 @@ class Cache:
         self._cooldowns: dict[str, float] = {}  # provider -> until (429 back-off)
         self._lock = asyncio.Lock()
         self._now: Callable[[], float] = time.time
+        self._failing: dict[str, str] = {}  # provider -> kind of error already logged
+
+    def _log_outcome(self, provider: str, err: Exception | None, wait: int = 0) -> None:
+        """Log an upstream error once per provider until its kind changes or it clears.
+        The device only says "Usage data unavailable"; the reason is here."""
+        kind = "" if err is None else type(err).__name__  # the text can vary each time
+        if kind == self._failing.get(provider, ""):
+            return
+        self._failing[provider] = kind
+        msg = str(err) or kind
+        if err is None:
+            log.info("usage: %s: upstream ok again", provider)
+        elif wait:
+            log.warning("usage: %s: %s, not asking again for %ds", provider, msg, wait)
+        else:
+            log.warning("usage: %s: %s", provider, msg)
 
     def providers(self) -> list[str]:
         return sorted(self._fetchers.keys())
@@ -228,18 +244,21 @@ class Cache:
                 self._entries[provider] = _Entry(snap=snap, fetched=now)
                 self._cooldowns.pop(provider, None)
                 self._inflight.pop(provider, None)
+            self._log_outcome(provider, None)
             return snap
         except Exception as e:
             async with self._lock:
                 entry = self._entries.get(provider)
                 if entry is not None:
                     entry.last_err = e
+                secs = 0
                 if isinstance(e, RateLimited):
                     # Honor Retry-After (clamped to [60s, 1h]); default 60s
                     # when the upstream gave no hint.
                     secs = min(e.retry_after, 3600) if e.retry_after > 0 else 60
                     self._cooldowns[provider] = self._now() + secs
                 self._inflight.pop(provider, None)
+            self._log_outcome(provider, e, secs)
             raise
 
 
@@ -280,6 +299,8 @@ def _retry_after(resp: aiohttp.ClientResponse) -> int:
 async def _read_json(resp: aiohttp.ClientResponse) -> dict:
     try:
         return await resp.json(content_type=None)
+    except asyncio.TimeoutError:
+        raise  # a slow body is a transport failure, not a malformed one
     except Exception as e:
         raise ParseUpstream(f"json: {e}") from e
 
@@ -323,8 +344,9 @@ class ClaudeFetcher:
                 if resp.status < 200 or resp.status >= 300:
                     raise Upstream(f"status={resp.status}")
                 doc = await _read_json(resp)
-        except aiohttp.ClientError as e:
-            raise Transport(str(e)) from e
+        except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+            # ClientTimeout raises TimeoutError, which is not a ClientError.
+            raise Transport(str(e) or "timeout") from e
 
         now = time.time()
         snap = Snapshot(
@@ -424,8 +446,9 @@ class CodexFetcher:
                 if resp.status < 200 or resp.status >= 300:
                     raise Upstream(f"status={resp.status}")
                 doc = await _read_json(resp)
-        except aiohttp.ClientError as e:
-            raise Transport(str(e)) from e
+        except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+            # ClientTimeout raises TimeoutError, which is not a ClientError.
+            raise Transport(str(e) or "timeout") from e
 
         snap = Snapshot(tier=str(doc.get("plan_type") or "unknown"))
         rl = doc.get("rate_limit") or {}
@@ -489,12 +512,18 @@ class CodexFetcher:
 def _codex_eta(win: dict) -> int:
     ra = win.get("reset_after_seconds")
     if isinstance(ra, (int, float)):
-        return int(ra)
+        return _u32(ra)
     at = win.get("reset_at")
     if isinstance(at, (int, float)):
-        eta = int(at) - int(time.time())
-        return max(0, eta)
+        return _u32(at - int(time.time()))
     return 0
+
+
+def _u32(v: float) -> int:
+    """Floor into the u32 wire range (Go and JS do the same)."""
+    if v != v:  # NaN
+        return 0
+    return math.floor(min(max(0, v), 0xFFFFFFFF))
 
 
 # ---------------------------------------------------------------------------
@@ -632,8 +661,9 @@ class AntigravityFetcher:
                 if resp.status < 200 or resp.status >= 300:
                     raise Upstream(f"status={resp.status}")
                 doc = await _read_json(resp)
-        except aiohttp.ClientError as e:
-            raise Transport(str(e)) from e
+        except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+            # ClientTimeout raises TimeoutError, which is not a ClientError.
+            raise Transport(str(e) or "timeout") from e
 
         snap = Snapshot(
             # Weekly-only quota: hide the session/daily card, surface weekly.

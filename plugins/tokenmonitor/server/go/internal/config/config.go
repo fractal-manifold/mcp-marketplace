@@ -63,6 +63,8 @@ type Config struct {
 	pskBytes []byte
 	// salvaged names the sections dropped to make a broken file loadable.
 	salvaged []string
+	// warnings names settings that were read but replaced by a usable value.
+	warnings []string
 }
 
 type Server struct {
@@ -596,6 +598,7 @@ func parseConfig(src []byte) (*Config, error) {
 	// forward so existing installs keep working. We detect "provided" by a
 	// non-zero deprecated section against the still-default new one.
 	mergeLegacyGemini(cfg, src)
+	normalizeSecurity(cfg)
 
 	// Auth is format-checked here but not resolved: a section carrying a
 	// malformed key has to fail so salvageTOML drops it, and the caller then
@@ -772,6 +775,30 @@ func definesKey(src []byte, path ...string) bool {
 // Salvaged lists the config sections that had to be dropped to get a loadable
 // config, plus the parse error that caused it. Empty for a clean load.
 func (c *Config) Salvaged() []string { return c.salvaged }
+
+// Warnings lists settings the file gave a value that cannot be used as written,
+// and what is in effect instead.
+func (c *Config) Warnings() []string { return c.warnings }
+
+// normalizeSecurity makes the replay window hold whatever the file says. A
+// signed request is acceptable from skew seconds before its timestamp to skew
+// seconds after, so a nonce forgotten in less than 2*skew can be replayed.
+func normalizeSecurity(cfg *Config) {
+	s, def := &cfg.Security, defaults().Security
+	fix := func(key string, v *int, want int, why string) {
+		cfg.warnings = append(cfg.warnings, fmt.Sprintf("security.%s = %d %s; using %d", key, *v, why, want))
+		*v = want
+	}
+	if s.MaxTimestampSkewSeconds <= 0 {
+		fix("max_timestamp_skew_seconds", &s.MaxTimestampSkewSeconds, def.MaxTimestampSkewSeconds, "is not positive")
+	}
+	if s.NonceCacheTTLSeconds <= 0 {
+		fix("nonce_cache_ttl_seconds", &s.NonceCacheTTLSeconds, def.NonceCacheTTLSeconds, "is not positive")
+	}
+	if window := 2 * s.MaxTimestampSkewSeconds; s.NonceCacheTTLSeconds < window {
+		fix("nonce_cache_ttl_seconds", &s.NonceCacheTTLSeconds, window, "is shorter than twice max_timestamp_skew_seconds")
+	}
+}
 
 // Unusable returns a config built purely from defaults, with an ephemeral
 // random PSK, for the degraded start the MCP entrypoint performs when Load()

@@ -164,7 +164,13 @@ type Pricing struct {
 	mu       sync.Mutex
 	table    *PriceTable
 	loadedAt time.Time
+	validFor time.Duration // ttl, or pricingRetry after a failed download
 }
+
+// pricingRetry is how long the fallback (or stale) table is kept after a
+// failed download. Keeping it for the whole TTL would leave models the
+// embedded table does not know at $0 for a day over one network blip.
+const pricingRetry = 10 * time.Minute
 
 // Logger is the minimal logging surface (matches *log.Logger.Printf).
 type Logger interface{ Printf(format string, v ...any) }
@@ -251,14 +257,14 @@ func (p *Pricing) Table(ctx context.Context, now time.Time) *PriceTable {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	if p.table != nil && now.Sub(p.loadedAt) < p.ttl {
+	if p.table != nil && now.Sub(p.loadedAt) < p.validFor {
 		return p.table
 	}
 	nowMs := now.UnixMilli()
 	disk, hasDisk := p.readDisk()
 	if hasDisk && now.Sub(time.UnixMilli(disk.FetchedAtMs)) < p.ttl {
 		p.table = &PriceTable{rates: disk.Prices, Source: "litellm"}
-		p.loadedAt = now
+		p.loadedAt, p.validFor = now, p.ttl
 		return p.table
 	}
 
@@ -266,7 +272,7 @@ func (p *Pricing) Table(ctx context.Context, now time.Time) *PriceTable {
 	if err == nil {
 		p.writeDisk(m, nowMs)
 		p.table = &PriceTable{rates: m, Source: "litellm"}
-		p.loadedAt = now
+		p.loadedAt, p.validFor = now, p.ttl
 		return p.table
 	}
 	p.logf("pricing: live fetch failed (%v); using %s", err, ternary(hasDisk, "stale cache", "fallback"))
@@ -275,7 +281,7 @@ func (p *Pricing) Table(ctx context.Context, now time.Time) *PriceTable {
 	} else {
 		p.table = fallbackTable()
 	}
-	p.loadedAt = now
+	p.loadedAt, p.validFor = now, min(p.ttl, pricingRetry)
 	return p.table
 }
 

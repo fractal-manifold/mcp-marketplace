@@ -160,8 +160,9 @@ type codexWindow struct {
 	// coerces the way the js/py runtimes do rather than hard-failing the whole
 	// JSON unmarshal. codexWindowSeconds() floors + range-checks it.
 	LimitWindowSeconds *float64 `json:"limit_window_seconds"`
-	ResetAfterSeconds  *uint32  `json:"reset_after_seconds"`
-	ResetAt            *int64   `json:"reset_at"`
+	// float64 for the same reason; codexResetETA floors and clamps them.
+	ResetAfterSeconds *float64 `json:"reset_after_seconds"`
+	ResetAt           *float64 `json:"reset_at"`
 }
 
 // codexWindowSeconds coerces limit_window_seconds to a u32 the same way js
@@ -285,13 +286,15 @@ func codexMap(d codexUsageDoc) Snapshot {
 // the broker's local clock.
 func codexResetETA(w *codexWindow) uint32 {
 	if w.ResetAfterSeconds != nil {
-		return *w.ResetAfterSeconds
+		return floorU32(*w.ResetAfterSeconds)
 	}
 	if w.ResetAt != nil {
-		eta := *w.ResetAt - time.Now().Unix()
-		if eta > 0 {
-			return uint32(eta)
-		}
+		return floorU32(math.Floor(*w.ResetAt) - float64(time.Now().Unix()))
 	}
 	return 0
+}
+
+// floorU32 floors v into the u32 wire range (js and py do the same).
+func floorU32(v float64) uint32 {
+	return uint32(math.Min(math.Max(0, math.Floor(v)), math.MaxUint32))
 }

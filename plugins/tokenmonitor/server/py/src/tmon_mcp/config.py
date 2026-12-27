@@ -429,6 +429,8 @@ class Config:
     # Sections dropped to get a loadable config, plus the parse error that
     # caused it. Empty for a clean load. See _salvage_toml.
     salvaged: list[str] = field(default_factory=list)
+    # Settings that were read but replaced by a usable value.
+    warnings: list[str] = field(default_factory=list)
 
     def psk(self) -> bytes:
         return self.psk_bytes
@@ -621,6 +623,26 @@ def _require_types(cfg: Config) -> None:
             raise ValueError(f"{section}.{key} must be {label}")
 
 
+def _normalize_security(cfg: Config) -> None:
+    """Make the replay window hold whatever the file says.
+
+    A signed request is acceptable from skew seconds before its timestamp to
+    skew seconds after, so a nonce forgotten in less than 2*skew can be
+    replayed. Mirror of Go config.normalizeSecurity."""
+    s, default = cfg.security, Security()
+
+    def fix(key: str, want: int, why: str) -> None:
+        cfg.warnings.append(f"security.{key} = {getattr(s, key)} {why}; using {want}")
+        setattr(s, key, want)
+
+    for key in ("max_timestamp_skew_seconds", "nonce_cache_ttl_seconds"):
+        if getattr(s, key) <= 0:
+            fix(key, getattr(default, key), "is not positive")
+    window = 2 * s.max_timestamp_skew_seconds
+    if s.nonce_cache_ttl_seconds < window:
+        fix("nonce_cache_ttl_seconds", window, "is shorter than twice max_timestamp_skew_seconds")
+
+
 def _parse_config(text: str) -> Config:
     """Turn TOML source into a validated Config.
 
@@ -669,6 +691,7 @@ def _parse_config(text: str) -> Config:
     # error in Go; `max_timestamp_skew_seconds = "off"` would make every
     # comparison against it false in JS, silently disabling timestamp expiry.
     _require_types(cfg)
+    _normalize_security(cfg)
 
     # Auth is format-checked here but not resolved: a section carrying a
     # malformed key has to fail so _salvage_toml drops it, and the caller then

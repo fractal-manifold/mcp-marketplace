@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import json
 import logging
+import secrets
 import signal
 import sys
 import time
@@ -71,21 +72,25 @@ def _run_status(cfg) -> int:
     addr = f"{cfg.server.bind}:{cfg.server.port}"
     host = "127.0.0.1" if cfg.server.bind in ("0.0.0.0", "") else cfg.server.bind
     url = f"http://{host}:{cfg.server.port}/credentials"
-    nonce = "0123456789abcdef0123456789abcdef"
+    # Random like any other request's: a fixed one is a replay the second time.
+    nonce = secrets.token_hex(16)
     ts = str(int(time.time()))
     sig = auth.compute_signature(cfg.psk(), "GET", "/credentials", ts, nonce, "", "")
     headers = {"X-Tmon-Timestamp": ts, "X-Tmon-Nonce": nonce, "X-Tmon-Signature": sig}
     out: dict = {"addr": addr, "probe_url": url}
     try:
+        import urllib.error
         import urllib.request
         req = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(req, timeout=2) as resp:
-            status = resp.status
-            if status == 200:
-                out["broker"] = "leader_elsewhere"
-            else:
-                out["broker"] = "up_but_rejecting"
-            out["http_status"] = status
+        try:
+            with urllib.request.urlopen(req, timeout=2) as resp:
+                status = resp.status
+        except urllib.error.HTTPError as e:
+            # urllib raises on 4xx/5xx, but an answer is not "down".
+            status = e.code
+            e.close()
+        out["broker"] = "leader_elsewhere" if status == 200 else "up_but_rejecting"
+        out["http_status"] = status
     except Exception as e:
         out["broker"] = "down"
         out["error"] = str(e)
@@ -312,6 +317,8 @@ def main() -> int:
             len(cfg.salvaged) - 1,
             "; ".join(cfg.salvaged),
         )
+    for w in cfg.warnings:
+        logger.warning("config: %s", w)
 
     if args.once:
         return _run_once(cfg)

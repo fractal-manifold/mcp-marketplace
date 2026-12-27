@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // tokenmonitor-mcp-js entry point. Same CLI flags as the Go impl.
 
+import { randomBytes } from "node:crypto";
 import { createServer } from "node:http";
 import { request as httpRequest } from "node:http";
 import process from "node:process";
@@ -109,7 +110,8 @@ function runStatus(cfg) {
     const host = (cfg.server.bind === "0.0.0.0" || !cfg.server.bind) ? "127.0.0.1" : cfg.server.bind;
     const url = `http://${host}:${cfg.server.port}/credentials`;
     const ts = String(Math.floor(Date.now() / 1000));
-    const nonce = "0123456789abcdef0123456789abcdef";
+    // Random like any other request's: a fixed one is a replay the second time.
+    const nonce = randomBytes(16).toString("hex");
     const sig = auth.computeSignature(cfg.psk(), "GET", "/credentials", ts, nonce, "", "");
     const out = { addr, probe_url: url };
     const req = httpRequest({
@@ -325,6 +327,8 @@ async function main() {
   if (cfg.salvaged && cfg.salvaged.length > 0) {
     logger.warn(`config: loaded with ${cfg.salvaged.length - 1} section(s) ignored: ${cfg.salvaged.join("; ")}`);
   }
+
+  for (const w of cfg.warnings || []) logger.warn(`config: ${w}`);
 
   // Process-level guards. A throw escaping the http 'request' listener (or a
   // rejected promise inside a handler) would otherwise take the whole process

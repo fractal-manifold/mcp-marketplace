@@ -71,8 +71,8 @@ export function load(path) {
   let doc;
   try {
     doc = JSON.parse(rawText);
-  } catch (e) {
-    throw new CredsParse(`credentials parse error: ${e.message}`);
+  } catch { // its message can quote the start of a token
+    throw new CredsParse("credentials file is not valid JSON");
   }
   const oauth = doc?.claudeAiOauth || {};
   const token = oauth.accessToken || "";
@@ -111,8 +111,8 @@ export function loadCodex(path) {
   let doc;
   try {
     doc = JSON.parse(readFileSync(path, "utf8"));
-  } catch (e) {
-    throw new CredsParse(`codex auth parse error: ${e.message}`);
+  } catch { // its message can quote the start of a token
+    throw new CredsParse("codex auth file is not valid JSON");
   }
   const tokens = doc?.tokens || {};
   const access = tokens.access_token || doc?.access_token || "";

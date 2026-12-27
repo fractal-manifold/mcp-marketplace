@@ -568,7 +568,7 @@ async def _self_ping(deps: Deps) -> dict:
 
     url = f"http://{_self_host(deps.cfg)}:{deps.cfg.server.port}/credentials"
     ts = str(int(time.time()))
-    nonce = "1111111111111111deadbeefdeadbeef"
+    nonce = _fresh_hex_nonce()
     sig = auth.compute_signature(deps.cfg.psk(), "GET", "/credentials", ts, nonce, "", "")
     headers = {"X-Tmon-Timestamp": ts, "X-Tmon-Nonce": nonce, "X-Tmon-Signature": sig}
     try:

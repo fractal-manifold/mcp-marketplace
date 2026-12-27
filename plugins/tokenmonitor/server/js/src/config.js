@@ -305,7 +305,28 @@ function defaults() {
     // Sections dropped to get a loadable config, plus the parse error that
     // caused it. Empty for a clean load. See salvageTOML.
     salvaged: [],
+    // Settings that were read but replaced by a usable value.
+    warnings: [],
   };
+}
+
+// normalizeSecurity makes the replay window hold whatever the file says. A
+// signed request is acceptable from skew seconds before its timestamp to skew
+// seconds after, so a nonce forgotten in less than 2*skew can be replayed.
+// Mirror of Go config.normalizeSecurity.
+function normalizeSecurity(cfg) {
+  const s = cfg.security, def = defaults().security;
+  const fix = (key, want, why) => {
+    cfg.warnings.push(`security.${key} = ${s[key]} ${why}; using ${want}`);
+    s[key] = want;
+  };
+  for (const key of ["max_timestamp_skew_seconds", "nonce_cache_ttl_seconds"]) {
+    if (s[key] <= 0) fix(key, def[key], "is not positive");
+  }
+  const window = 2 * s.max_timestamp_skew_seconds;
+  if (s.nonce_cache_ttl_seconds < window) {
+    fix("nonce_cache_ttl_seconds", window, "is shorter than twice max_timestamp_skew_seconds");
+  }
 }
 
 function mergeSection(target, src, name) {
@@ -405,6 +426,7 @@ function parseConfig(raw) {
       throw new Error(`${section}.${key} must be ${label}`);
     }
   }
+  normalizeSecurity(cfg);
   // Auth is format-checked here but not resolved: a section carrying a
   // malformed key has to fail so salvageTOML drops it, and the caller then
   // falls back to the sidecar.

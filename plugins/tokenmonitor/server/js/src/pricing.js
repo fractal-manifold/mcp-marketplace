@@ -127,6 +127,11 @@ function parseLiteLLM(doc) {
 // and rewrite the cache, else stale disk cache, else embedded fallback.
 // Never throws — pricing problems degrade to fallback/none, they don't
 // blank the spend response.
+// How long the fallback (or stale) table is kept after a failed download.
+// Keeping it for the whole TTL would leave models the embedded table does not
+// know at $0 for a day over one network blip.
+const RETRY_MS = 10 * 60 * 1000;
+
 export class Pricing {
   constructor({ url, cachePath, ttlHours = 24, fetchImpl = fetch, logger } = {}) {
     this.url = url;
@@ -136,6 +141,7 @@ export class Pricing {
     this.logger = logger;
     this._table = null;
     this._loadedAt = 0;
+    this._validMs = 0; // ttlMs, or RETRY_MS after a failed download
     this._inflight = null;
   }
 
@@ -174,12 +180,13 @@ export class Pricing {
 
   // Returns a PriceTable. nowMs lets tests pin time.
   async table(nowMs = Date.now()) {
-    if (this._table && nowMs - this._loadedAt < this.ttlMs) return this._table;
+    if (this._table && nowMs - this._loadedAt < this._validMs) return this._table;
 
     const disk = this._readDiskCache();
     if (disk && nowMs - disk.fetchedAt < this.ttlMs) {
       this._table = new PriceTable(disk.map, "litellm", false);
       this._loadedAt = nowMs;
+      this._validMs = this.ttlMs;
       return this._table;
     }
 
@@ -188,8 +195,10 @@ export class Pricing {
         try {
           const map = await this._fetchLive();
           this._writeDiskCache(map, nowMs);
+          this._validMs = this.ttlMs;
           return new PriceTable(map, "litellm", false);
         } catch (e) {
+          this._validMs = RETRY_MS;
           this.logger?.info?.(`pricing: live fetch failed (${e.message}); using ${disk ? "stale cache" : "fallback"}`);
           if (disk) return new PriceTable(disk.map, "litellm", true);
           return fallbackTable();

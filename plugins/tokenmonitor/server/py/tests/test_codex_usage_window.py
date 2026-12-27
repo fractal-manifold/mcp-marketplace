@@ -154,3 +154,29 @@ async def test_codex_legacy_two_window(monkeypatch):
     assert snap.weekly_pct == 6
     assert snap.weekly_window_seconds == 604800
     assert [(s.label, s.pct) for s in snap.slots] == [("Session", 33), ("Weekly", 6)]
+
+
+async def test_codex_reset_fields_are_coerced(monkeypatch):
+    """Fractional, negative and oversized values, as in the go and js suites."""
+    import time
+
+    for fields, lo, hi in [
+        ({"reset_after_seconds": 1234.5}, 1234, 1234),
+        ({"reset_after_seconds": -3}, 0, 0),
+        ({"reset_after_seconds": 5_000_000_000}, 4294967295, 4294967295),
+        ({"reset_at": time.time() + 1000.5}, 995, 1001),
+        ({"reset_at": 12.5}, 0, 0),
+    ]:
+        body = {"rate_limit": {"primary_window": {"used_percent": 7, "limit_window_seconds": 604800, **fields}}}
+        snap = await _fetcher(monkeypatch).fetch(_FakeSession(body))
+        assert snap.weekly_pct == 7
+        assert lo <= snap.weekly_reset_eta_seconds <= hi, fields
+
+
+def test_infinite_reset_does_not_raise():
+    """json.loads accepts Infinity; the reply must still be served."""
+    from tmon_mcp.usage import _codex_eta
+
+    assert _codex_eta({"reset_after_seconds": float("inf")}) == 0xFFFFFFFF
+    assert _codex_eta({"reset_after_seconds": float("nan")}) == 0
+    assert _codex_eta({"reset_at": float("-inf")}) == 0

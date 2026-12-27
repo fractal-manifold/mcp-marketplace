@@ -67,6 +67,10 @@ export function windowStarts(nowMs) {
   return { today, week, month };
 }
 
+// Start of the longest window reported. The ISO week can begin in the previous
+// month, so it is not always the month.
+function oldestStart(starts) { return Math.min(starts.week, starts.month); }
+
 // -----------------------------------------------------------------------
 // Token bundles + accumulation
 // -----------------------------------------------------------------------
@@ -82,6 +86,15 @@ function addInto(dst, rec) {
 }
 function bundleTotal(b) {
   return b.input_tokens + b.output_tokens + b.cache_read_tokens + b.cache_creation_tokens;
+}
+
+// De-duplicate one keyed record ACROSS files: a resumed or forked session
+// starts with a copy of the lines it continues from. It is not done in the
+// parser because the parsed records are cached per file.
+function addResponse(set, rec) {
+  const old = set.get(rec.key);
+  const d = old ? bundleTotal(rec) - bundleTotal(old) : 1;
+  if (d > 0 || (d === 0 && rec.ts < old.ts)) set.set(rec.key, rec);
 }
 
 // Accumulator: per-window maps of model -> bundle.
@@ -100,8 +113,8 @@ class Acc {
   // rec: {model, ts(ms), input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens}
   add(rec) {
     if (!rec.model || !Number.isFinite(rec.ts)) return;
-    if (rec.ts < this.starts.month) return; // outside all windows we report
-    this._addTo(this.month, rec);
+    if (rec.ts < oldestStart(this.starts)) return; // outside all windows we report
+    if (rec.ts >= this.starts.month) this._addTo(this.month, rec);
     if (rec.ts >= this.starts.week) this._addTo(this.week, rec);
     if (rec.ts >= this.starts.today) this._addTo(this.today, rec);
   }
@@ -181,12 +194,18 @@ function parseISO(ts) {
 // Claude — ~/.claude/projects/**/*.jsonl (per-message usage)
 // -----------------------------------------------------------------------
 
-function claudeRecords(path) {
+// One record per API response. Claude Code writes a line per content block,
+// each repeating the usage of the whole response, so lines that share
+// message.id + requestId are one response and the last one wins. See
+// compat/SPEND_WIRE.md, "Counting Claude responses".
+export function claudeRecords(path) {
   const out = [];
+  const at = new Map();
   for (const line of readLines(path)) {
     if (!line) continue;
     let o;
     try { o = JSON.parse(line); } catch { continue; }
+    if (!o || typeof o !== "object") continue;
     const msg = o.message;
     if (!msg || typeof msg !== "object") continue;
     const model = msg.model;
@@ -195,14 +214,22 @@ function claudeRecords(path) {
     if (!u || typeof u !== "object") continue;
     const ts = parseISO(o.timestamp);
     if (!Number.isFinite(ts)) continue;
-    out.push({
+    const rec = {
+      key: "",
       model,
       ts,
       input_tokens: Number(u.input_tokens) || 0,
       output_tokens: Number(u.output_tokens) || 0,
       cache_read_tokens: Number(u.cache_read_input_tokens) || 0,
       cache_creation_tokens: Number(u.cache_creation_input_tokens) || 0,
-    });
+    };
+    if (msg.id) {
+      rec.key = `${msg.id}\0${o.requestId || ""}`;
+      const i = at.get(rec.key);
+      if (i !== undefined) { out[i] = rec; continue; }
+      at.set(rec.key, out.length);
+    }
+    out.push(rec);
   }
   return out;
 }
@@ -266,7 +293,7 @@ function geminiRecords(path) {
     if (!line) continue;
     let o;
     try { o = JSON.parse(line); } catch { continue; }
-    if (o.type !== "gemini") continue;
+    if (!o || o.type !== "gemini") continue;
     const t = o.tokens;
     if (!t || typeof t !== "object") continue;
     const ts = parseISO(o.timestamp);
@@ -320,7 +347,7 @@ function codexHasSubscription(authPath) {
 // Per-provider fetchers
 // -----------------------------------------------------------------------
 
-class ProviderSpend {
+export class ProviderSpend {
   // kind: "claude" | "codex" | "gemini"
   constructor(kind, { root, fileMatch, parse, hasSub, pricing }) {
     this.kind = kind;
@@ -334,16 +361,21 @@ class ProviderSpend {
 
   async fetch(nowMs = Date.now()) {
     const starts = windowStarts(nowMs);
-    // 1-day slack so a session crossing local midnight at month start is
+    // 1-day slack so a session crossing local midnight at the window start is
     // not dropped by the mtime prefilter.
-    const cutoff = starts.month - 86400_000;
+    const cutoff = oldestStart(starts) - 86400_000;
     const files = listFiles(this.root, this.fileMatch).filter((f) => f.mtimeMs >= cutoff);
 
     const acc = new Acc(starts);
+    const responses = new Map();
     for (const f of files) {
       const records = this.fileCache.get(f, this.parse);
-      for (const r of records) acc.add(r);
+      for (const r of records) {
+        if (r.key) addResponse(responses, r);
+        else acc.add(r);
+      }
     }
+    for (const r of responses.values()) acc.add(r);
 
     const table = await this.pricing.table(nowMs);
     const snap = emptySpend();

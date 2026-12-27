@@ -16,6 +16,7 @@ import { LeaseBusyError, LeaseUnknownError } from "../usbprov/lease.js";
 import { canonicalPort } from "../usbprov/serial.js";
 import { createHash } from "node:crypto";
 import { createReadStream, statSync, readFileSync } from "node:fs";
+import { pipeline } from "node:stream";
 import { resolve as resolvePath, sep as pathSep, join as joinPath } from "node:path";
 
 function writeJSON(res, status, body) {
@@ -158,9 +159,35 @@ function authHeadersAreASCII(req) {
   return true;
 }
 
+// The charset of what a device reports about itself. Deliberately not the full
+// serial or semver grammar: a dev unit reports "DEV-<device_id>", and a build
+// this broker cannot order is still worth showing.
+const REPORTED_ID_RE = /^[A-Za-z0-9-]{1,32}$/;
+const REPORTED_VERSION_RE = /^[0-9A-Za-z.+-]{1,31}$/;
+
+// reportedHeader returns a self-description header that is about to be stored
+// in the device's record, or "" when it is absent or malformed. These headers
+// are outside the HMAC, so anyone on the path can set them on a validly signed
+// request; a malformed one is ignored, which keeps the value already on record.
+function reportedHeader(req, name, re, deviceID, logger) {
+  const v = String(req.headers[name] || "").trim();
+  if (!v || re.test(v)) return v;
+  logger.warn(`device ${deviceID}: ignoring malformed ${name} ${JSON.stringify(v.slice(0, 64))}`);
+  return "";
+}
+
 export function createHandler({ cfg, cache, state, fwLogs, registry, logger, usageCache, spendCache, leaseManager }) {
   return (req, res) => {
-    const url = new URL(req.url, `http://${req.headers.host || "localhost"}`);
+    // Only the path and query are wanted, so the base is fixed: the Host header
+    // is the client's to write and one that is not a valid authority would
+    // throw. The target can throw too ("//"), and a throw here leaves the
+    // request unanswered.
+    let url;
+    try {
+      url = new URL(req.url, "http://localhost");
+    } catch {
+      return writeError(res, 400, "bad request target");
+    }
     // Sign and route off the PERCENT-DECODED path, matching Go's
     // net/http r.URL.Path and aiohttp's req.path (both decoded). So
     // /usage/cla%75de and /usage/claude produce an identical canonical input
@@ -339,9 +366,11 @@ async function handleFirmware({ cfg, cache, registry, logger, name }, req, res) 
   res.setHeader("Content-Length", end - start + 1);
   res.statusCode = status;
   if (req.method === "HEAD") return res.end();
-  const stream = createReadStream(full, { start, end });
-  stream.on("error", () => res.destroy());
-  stream.pipe(res);
+  // pipeline, not pipe: pipe leaves the file open when the client goes away
+  // mid-download, and a device on poor WiFi does that over and over.
+  pipeline(createReadStream(full, { start, end }), res, (err) => {
+    if (err) res.destroy();
+  });
 }
 
 // verifyForPath runs the same HMAC dance as /credentials but for any
@@ -708,9 +737,10 @@ function handleDeviceSync({ cfg, cache, state, registry, logger, deviceID }, req
     try { registry.touch(deviceID, req.socket?.remoteAddress || "", auth.responseSigHost(req)); } catch (e) { logger.warn(`touch: ${e.message}`); }
     // Schema v2: capture factory identity from headers. Not bound to
     // HMAC — metadata only; the Ed25519 manifest enforces SKU.
-    const serialHdr = String(req.headers["x-tmon-serial"] || "");
+    const serialHdr = reportedHeader(req, "x-tmon-serial", REPORTED_ID_RE, deviceID, logger);
+    const skuHdr = reportedHeader(req, "x-tmon-sku", REPORTED_ID_RE, deviceID, logger);
     if (serialHdr) {
-      try { registry.setSerial(deviceID, serialHdr, String(req.headers["x-tmon-sku"] || "")); }
+      try { registry.setSerial(deviceID, serialHdr, skuHdr); }
       catch (e) { logger.warn(`set-serial: ${e.message}`); }
     }
     // Mirror the device's anti-rollback floor, following it in both directions
@@ -730,7 +760,7 @@ function handleDeviceSync({ cfg, cache, state, registry, logger, deviceID }, req
     // OTA auto-discovery loop (ota.js decide()) doesn't re-stage a release the
     // device already runs after a canary revert — its compareSemver/floor
     // guards key off active.payload.firmware_version.
-    const fwHdr = String(req.headers["x-tmon-fw-version"] || "").trim();
+    const fwHdr = reportedHeader(req, "x-tmon-fw-version", REPORTED_VERSION_RE, deviceID, logger);
     if (fwHdr) {
       try { registry.setActiveFirmwareVersion(deviceID, fwHdr); }
       catch (e) { logger.warn(`set-fw-version: ${e.message}`); }

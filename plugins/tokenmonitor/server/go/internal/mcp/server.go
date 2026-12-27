@@ -433,7 +433,7 @@ func runSelfPing(ctx context.Context, cfg *config.Config) healthCheck {
 	}
 	url := "http://" + net.JoinHostPort(host, strconv.Itoa(cfg.Server.Port)) + "/credentials"
 
-	nonce := "1111111111111111deadbeefdeadbeef"
+	nonce := freshNonce()
 	ts := strconv.FormatInt(time.Now().Unix(), 10)
 	sig := auth.ComputeSignature(cfg.PSK(), "GET", "/credentials", ts, nonce, "", "")
 

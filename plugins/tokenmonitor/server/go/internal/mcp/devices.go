@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -267,15 +268,15 @@ func handleRegisterDevice(d Deps) server.ToolHandlerFunc {
 		}
 		payload.City = strings.TrimSpace(req.GetString("city", ""))
 		if v := req.GetFloat("br_day", 0); v > 0 {
-			u8 := clamp8(uint8(v), 10, 100)
+			u8 := clamp8(v, 10, 100)
 			payload.BrDay = &u8
 		}
 		if v := req.GetFloat("br_night", 0); v > 0 {
-			u8 := clamp8(uint8(v), 5, 100)
+			u8 := clamp8(v, 5, 100)
 			payload.BrNight = &u8
 		}
 		if v := req.GetFloat("vol", -1); v >= 0 {
-			u8 := clamp8(uint8(v), 0, 100)
+			u8 := clamp8(v, 0, 100)
 			payload.Vol = &u8
 		}
 
@@ -357,15 +358,15 @@ func handleSetDevicePending(d Deps) server.ToolHandlerFunc {
 			update.City = v
 		}
 		if v := req.GetFloat("br_day", 0); v > 0 {
-			u8 := clamp8(uint8(v), 10, 100)
+			u8 := clamp8(v, 10, 100)
 			update.BrDay = &u8
 		}
 		if v := req.GetFloat("br_night", 0); v > 0 {
-			u8 := clamp8(uint8(v), 5, 100)
+			u8 := clamp8(v, 5, 100)
 			update.BrNight = &u8
 		}
 		if v := req.GetFloat("vol", -1); v >= 0 {
-			u8 := clamp8(uint8(v), 0, 100)
+			u8 := clamp8(v, 0, 100)
 			update.Vol = &u8
 		}
 
@@ -449,13 +450,7 @@ func handleSetDevicePending(d Deps) server.ToolHandlerFunc {
 			update.AutorotateEnabled = &v
 		}
 		if _, ok := anyProv["autorotate_interval_s"]; ok {
-			v := uint16(req.GetFloat("autorotate_interval_s", 30))
-			if v < 1 {
-				v = 1
-			}
-			if v > 300 {
-				v = 300
-			}
+			v := uint16(clampFloat(req.GetFloat("autorotate_interval_s", 30), 1, 300))
 			update.AutorotateIntervalS = &v
 		}
 
@@ -478,7 +473,7 @@ func handleSetDevicePending(d Deps) server.ToolHandlerFunc {
 			update.PanelEnabled = &v
 		}
 		if _, ok := anyProv["pet_species"]; ok {
-			sp := clamp8(uint8(req.GetFloat("pet_species", 0)), 0, 9)
+			sp := clamp8(req.GetFloat("pet_species", 0), 0, 9)
 			update.PetSpecies = &sp
 		}
 		if v := req.GetString("pet_name", ""); v != "" {
@@ -634,14 +629,21 @@ func validChannelArg(raw string) (string, bool) {
 	return "", false
 }
 
-func clamp8(v, lo, hi uint8) uint8 {
-	if v < lo {
+// clampFloat bounds a tool argument while it is still a float64. Converting
+// first wraps (uint8(300) is 44) and clamping afterwards cannot tell.
+func clampFloat(v, lo, hi float64) float64 {
+	switch {
+	case v > hi:
+		return hi
+	case v >= lo:
+		return v
+	default: // below lo, or NaN
 		return lo
 	}
-	if v > hi {
-		return hi
-	}
-	return v
+}
+
+func clamp8(v float64, lo, hi uint8) uint8 {
+	return uint8(clampFloat(v, float64(lo), float64(hi)))
 }
 
 // handleRevertFirmware stages a pending whose firmware fields point at
@@ -669,7 +671,7 @@ func handleRevertFirmware(d Deps) server.ToolHandlerFunc {
 		fv := strings.TrimSpace(req.GetString("firmware_version", ""))
 		mb := strings.TrimSpace(req.GetString("firmware_manifest_b64", ""))
 		sb := strings.TrimSpace(req.GetString("firmware_manifest_sig_b64", ""))
-		targetSV := uint32(req.GetFloat("target_min_secure_version", 0))
+		targetSV := uint32(clampFloat(req.GetFloat("target_min_secure_version", 0), 0, math.MaxUint32))
 
 		if fu == "" || fs == "" || fv == "" || mb == "" || sb == "" {
 			return mcp.NewToolResultError("revert requires firmware_url, firmware_sha256, firmware_version, firmware_manifest_b64 and firmware_manifest_sig_b64"), nil

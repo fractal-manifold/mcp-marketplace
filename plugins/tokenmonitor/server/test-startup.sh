@@ -25,6 +25,21 @@
 # Run: sh server/test-startup.sh   (exit 0 = all passed)
 set -u
 
+# Half the scenarios have no usable [server] section and so fall on the default
+# port, where the developer's own broker may be answering: the test would talk to
+# it (and prove nothing about the one under test). Run in a private network
+# namespace where the system allows it.
+if [ -z "${TMON_TEST_NETNS:-}" ] && unshare -rn sh -c 'ip link set lo up' 2>/dev/null; then
+    # No network in there: fetch Go modules first, or the Go runtime would be
+    # skipped on a cold cache.
+    command -v go >/dev/null 2>&1 && ( cd "$(dirname "$0")/go" && go mod download ) >/dev/null 2>&1
+    exec env TMON_TEST_NETNS=1 unshare -rn sh -c 'ip link set lo up && exec sh "$0"' "$0"
+fi
+if [ -z "${TMON_TEST_NETNS:-}" ] && python3 -c 'import socket; socket.create_connection(("127.0.0.1", 8765), 1)' 2>/dev/null; then
+    echo "test-startup: a broker is already listening on 127.0.0.1:8765; stop it or run where network namespaces are allowed" >&2
+    exit 1
+fi
+
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 work=$(mktemp -d "${TMPDIR:-/tmp}/tmon-startup-test.XXXXXX")
 trap 'rm -rf "$work"' EXIT INT TERM

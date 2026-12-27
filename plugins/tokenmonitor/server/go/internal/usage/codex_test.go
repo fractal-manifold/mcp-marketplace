@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -320,5 +321,40 @@ func TestCodexFetcher_MissingRateLimit(t *testing.T) {
 	}
 	if len(snap.Slots) != 1 || snap.Slots[0].Label != "Weekly" {
 		t.Errorf("want single Weekly slot, got %+v", snap.Slots)
+	}
+}
+
+// reset_after_seconds / reset_at are not promised to be whole or positive. A
+// value like that must be coerced, not reject the whole answer, and the eta it
+// produces must fit the u32 wire field. Mirrored by the js and py suites.
+func TestCodexFetcher_ResetFieldsCoerced(t *testing.T) {
+	future := float64(time.Now().Unix()) + 1000.5
+	for _, c := range []struct {
+		fields   string
+		min, max uint32
+	}{
+		{`"reset_after_seconds": 1234.5`, 1234, 1234},
+		{`"reset_after_seconds": -3`, 0, 0},
+		{`"reset_after_seconds": 5000000000`, 4294967295, 4294967295},
+		{fmt.Sprintf(`"reset_at": %f`, future), 995, 1001},
+		{`"reset_at": 12.5`, 0, 0},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(`{"rate_limit":{"primary_window":{"used_percent":7,"limit_window_seconds":604800,` + c.fields + `}}}`))
+		}))
+		f := &CodexFetcher{
+			AuthPath: writeCodexAuth(t, time.Now().Add(time.Hour).Unix()),
+			HTTP:     &http.Client{Transport: rewriteHost(srv.URL)},
+			Now:      time.Now,
+		}
+		snap, err := f.Fetch(context.Background())
+		srv.Close()
+		if err != nil {
+			t.Errorf("%s: %v", c.fields, err)
+			continue
+		}
+		if e := snap.WeeklyResetETASeconds; snap.WeeklyPct != 7 || e < c.min || e > c.max {
+			t.Errorf("%s: pct=%v eta=%d, want 7 and %d..%d", c.fields, snap.WeeklyPct, e, c.min, c.max)
+		}
 	}
 }

@@ -14,6 +14,16 @@ import time
 from dataclasses import dataclass, field
 
 
+def _canonical_bytes(msg: str) -> bytes:
+    """The canonical string as the bytes that get signed: UTF-8.
+
+    Only the path can be non-ASCII (headers are gated by _auth_headers_ascii),
+    and it is attacker-controlled before authentication, so this must never
+    raise. surrogateescape gives back the raw byte the HTTP layer could not
+    decode, as Go signs it."""
+    return msg.encode("utf-8", "surrogateescape")
+
+
 def compute_signature(
     psk: bytes,
     method: str,
@@ -30,7 +40,7 @@ def compute_signature(
     contribute their trailing "\\n" separators, so the result is
     distinct from the deprecated v1 form.
     """
-    msg = f"{method}\n{path}\n{ts}\n{nonce}\n{device}\n{config_version}".encode("ascii")
+    msg = _canonical_bytes(f"{method}\n{path}\n{ts}\n{nonce}\n{device}\n{config_version}")
     return _hmac.new(psk, msg, hashlib.sha256).hexdigest()
 
 
@@ -49,9 +59,9 @@ def compute_signature_body(
     SHA-256 of the raw request body (the X-Tmon-Body-Sha256 header value).
     Only used when that header is present; requests without it keep the
     v2 form."""
-    msg = (
+    msg = _canonical_bytes(
         f"{method}\n{path}\n{ts}\n{nonce}\n{device}\n{config_version}\n{body_sha256}"
-    ).encode("ascii")
+    )
     return _hmac.new(psk, msg, hashlib.sha256).hexdigest()
 
 
@@ -348,10 +358,10 @@ def compute_response_signature(
     broker's tag — which verifies, and the device then adopts and caches the
     relay. See response_sig_host().
     """
-    msg = (
+    msg = _canonical_bytes(
         f"{RESPONSE_SIG_PREFIX}\n{device}\n{nonce.lower()}\n{host}\n{path}"
         f"\n{status}\n{body_sha256}"
-    ).encode("ascii")
+    )
     return _hmac.new(psk, msg, hashlib.sha256).hexdigest()
 
 

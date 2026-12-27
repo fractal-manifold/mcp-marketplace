@@ -115,6 +115,10 @@ func main() {
 		logger.Printf("config: loaded with %d section(s) ignored: %s", len(s)-1, strings.Join(s, "; "))
 	}
 
+	for _, w := range cfg.Warnings() {
+		logger.Printf("config: %s", w)
+	}
+
 	switch {
 	case *onceMode:
 		os.Exit(runOnce(cfg))
@@ -206,6 +210,9 @@ func runDaemon(cfg *config.Config, logger *log.Logger, logs *logbuf.Buffer, pers
 	// Pull-OTA poller: leader-only by construction (daemon mode is always
 	// the leader). Self-exits immediately when [ota] is not configured.
 	go ota.Run(ctx, cfg, reg, logger)
+	// Broker self-version check: what /sync, health and status advertise as
+	// "broker outdated".
+	go updatecheck.Run(ctx, Version, st, logger)
 	usageCache := buildUsageCache(cfg, logger)
 	spendCache := buildSpendCache(cfg, logger)
 	if err := broker.Serve(ctx, ln, cfg, st, logger, fwLogs, reg, usageCache, spendCache, lease); err != nil {
@@ -260,7 +267,9 @@ func buildUsageCache(cfg *config.Config, logger *log.Logger) *usage.Cache {
 		ttl = 30 * time.Second
 	}
 	logger.Printf("usage: providers=%v cache_ttl=%s", keysOf(fetchers), ttl)
-	return usage.NewCache(ttl, fetchers)
+	c := usage.NewCache(ttl, fetchers)
+	c.Logf = logger.Printf
+	return c
 }
 
 // buildSpendCache wires the per-provider local-log spend fetchers into a
@@ -406,7 +415,10 @@ func runStatus(cfg *config.Config) int {
 	}
 	url := "http://" + net.JoinHostPort(host, strconv.Itoa(cfg.Server.Port)) + "/credentials"
 
-	nonce := "0123456789abcdef0123456789abcdef"
+	// Random like any other request's: a fixed one is a replay the second time.
+	var nb [16]byte
+	_, _ = cryptorand.Read(nb[:])
+	nonce := hex.EncodeToString(nb[:])
 	ts := strconv.FormatInt(time.Now().Unix(), 10)
 	sig := auth.ComputeSignature(cfg.PSK(), "GET", "/credentials", ts, nonce, "", "")
 

@@ -1053,6 +1053,27 @@ async def _handle_device_panel(req: web.Request) -> web.Response:
     return resp
 
 
+# The charset of what a device reports about itself. Deliberately not the full
+# serial or semver grammar: a dev unit reports "DEV-<device_id>", and a build
+# this broker cannot order is still worth showing.
+_REPORTED_ID_RE = re.compile(r"[A-Za-z0-9-]{1,32}")
+_REPORTED_VERSION_RE = re.compile(r"[0-9A-Za-z.+-]{1,31}")
+
+
+def _reported_header(req: web.Request, name: str, pattern: re.Pattern, device_id: str) -> str:
+    """A self-description header that is about to be stored in the device's
+    record, or "" when it is absent or malformed.
+
+    These headers are outside the HMAC, so anyone on the path can set them on a
+    validly signed request; a malformed one is ignored, which keeps the value
+    already on record."""
+    v = req.headers.get(name, "").strip()
+    if not v or pattern.fullmatch(v):
+        return v
+    log.warning("device %s: ignoring malformed %s %a", device_id, name, v[:64])
+    return ""
+
+
 async def _handle_device_sync(req: web.Request) -> web.Response:
     cfg: Config = req.app["cfg"]
     cache: auth.NonceCache = req.app["cache"]
@@ -1126,11 +1147,11 @@ async def _handle_device_sync(req: web.Request) -> web.Response:
         _arm_response_signature(req, _psk_at([active, pending], res.psk_index), signed_path)
         # Schema v2: capture factory identity from headers. Not bound to
         # HMAC — metadata only. The Ed25519 manifest enforces SKU.
-        serial_hdr = req.headers.get("X-Tmon-Serial", "")
+        serial_hdr = _reported_header(req, "X-Tmon-Serial", _REPORTED_ID_RE, device_id)
+        sku_hdr = _reported_header(req, "X-Tmon-Sku", _REPORTED_ID_RE, device_id)
         if serial_hdr:
             try:
-                registry.set_serial(device_id, serial_hdr,
-                                    req.headers.get("X-Tmon-Sku", ""))
+                registry.set_serial(device_id, serial_hdr, sku_hdr)
             except Exception as e:
                 log.warning("registry set_serial %s: %s", device_id, e)
         # Mirror the device's anti-rollback floor, following it in both
@@ -1148,7 +1169,7 @@ async def _handle_device_sync(req: web.Request) -> web.Response:
         # Active.firmware_version (only-on-change). ota.decide() keys off it,
         # so this stops auto-discovery re-staging the same release after a
         # canary revert. Unsigned metadata, like serial/sku/min-sv above.
-        fw_hdr = req.headers.get("X-Tmon-Fw-Version", "")
+        fw_hdr = _reported_header(req, "X-Tmon-Fw-Version", _REPORTED_VERSION_RE, device_id)
         if fw_hdr:
             try:
                 registry.set_active_firmware_version(device_id, fw_hdr)
