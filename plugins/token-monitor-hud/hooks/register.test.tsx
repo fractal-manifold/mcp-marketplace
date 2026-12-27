@@ -133,9 +133,9 @@ test('band shows both windows, context and cost; pane shows burn rate and ETA', 
 
   const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
   const detail = await pane.find({ type: 'Text', text: /now 135\.0%\/h/ })
-  expect(detail?.text).toContain('full in 7m')
-  // 85% + 135%/h × 2h10m to reset
-  expect((await pane.find({ type: 'Text', text: /at reset/ }))?.text).toBe('→ 378% at reset ⚠️')
+  expect(detail?.text).toContain('full in 30m')
+  // the window average, as on the device: 85% after 2h50m of 5h, whatever the last 30 min did
+  expect((await pane.find({ type: 'Text', text: /at reset/ }))?.text).toBe('→ 150% at reset ⚠️')
   await pane.unmount()
 })
 

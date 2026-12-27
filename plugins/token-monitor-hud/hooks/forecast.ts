@@ -1,7 +1,7 @@
 import type { Sample, Window } from '../types'
 
 export const BURN_WINDOW_MS = 30 * 60 * 1000 // burn rate over the last 30 min
-const SHORT_WINDOW_MS = 5 * 3_600_000 // up to this, the recent rate leads the projection
+const SHORT_WINDOW_MS = 5 * 3_600_000 // up to this, the detail also shows the recent rate
 
 export const colorFor = (pct: number) => (pct >= 85 ? 'red' : pct >= 60 ? 'yellow' : 'green')
 export const dot = (pct: number) => (pct >= 85 ? '🔴' : pct >= 60 ? '🟡' : '🟢')
@@ -63,10 +63,10 @@ export type Forecast = {
 export const isShort = (w: Window) => w.windowMs !== undefined && w.windowMs <= SHORT_WINDOW_MS
 
 /**
- * Projection for one window. A short (≤ 5h) window: the last 30 min if there
- * is a reading (it reacts to what you are doing now), else the window average.
- * A long one: the window average (30 min is noise at weekly scale, and nights
- * count).
+ * Projection for one window, at its average since it opened: the same rule as
+ * the TokenMonitor device, so both show the same number. The last 30 min only
+ * stand in while the window is too young for an average; they are shown apart
+ * ("now"), because as a projection they swing with every pause.
  */
 export function forecast(w: Window, list: Sample[], now: number): Forecast {
   const reset = resetIn(w, now)
@@ -76,10 +76,10 @@ export function forecast(w: Window, list: Sample[], now: number): Forecast {
   let pace: number | undefined
   if (reset !== undefined && len !== undefined) {
     const elapsed = Math.max(0, len - reset)
-    if (elapsed >= 10 * 60_000) avg = (w.percentUsed / elapsed) * 3_600_000
+    if (elapsed >= 60_000) avg = (w.percentUsed / elapsed) * 3_600_000
     pace = w.percentUsed - (100 * elapsed) / len
   }
-  const rate = isShort(w) ? (recent ?? avg) : (avg ?? recent)
+  const rate = avg ?? recent
   if (rate === undefined || reset === undefined) return { recent, avg, rate, pace }
   const projected = w.percentUsed + Math.max(0, rate) * (reset / 3_600_000)
   const eta = rate > 0 && projected > 100 ? ((100 - w.percentUsed) / rate) * 3_600_000 : undefined
